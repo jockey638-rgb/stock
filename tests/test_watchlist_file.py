@@ -96,9 +96,10 @@ def test_local_path_env(monkeypatch, tmp_path):
 # ───────── GitHub Contents API ─────────
 
 class Resp:
-    def __init__(self, status, body=None):
+    def __init__(self, status, body=None, headers=None):
         self.status_code = status
         self._body = body or {}
+        self.headers = headers or {}
 
     def json(self):
         return self._body
@@ -186,25 +187,31 @@ def test_detect_commit_in_this_repo():
 
 
 class FakeCheck:
-    """브랜치 확인(GET branches) + 쓰기 권한 확인(POST git/blobs)."""
+    """브랜치 확인(GET branches) + 쓰기 권한 확인(POST git/blobs) + 토큰 주인(GET user)."""
 
-    def __init__(self, branch=200, blob=201):
-        self.branch, self.blob, self.calls = branch, blob, []
+    def __init__(self, branch=200, blob=201, scopes=None, login="me"):
+        self.branch, self.blob, self.scopes, self.login, self.calls = branch, blob, scopes, login, []
 
     def request(self, method, url, headers=None, timeout=None, params=None, json=None):
-        self.calls.append((method, url.split("/repos/me/repo")[1]))
+        self.calls.append((method, url.split("api.github.com")[1]))
+        if url.endswith("/user"):
+            return Resp(200, {"login": self.login})
         if method == "GET":
             assert url.endswith("/repos/me/repo/branches/main")
-            return Resp(self.branch)
+            return Resp(self.branch, headers={} if self.scopes is None else {"X-OAuth-Scopes": self.scopes})
         assert method == "POST" and url.endswith("/repos/me/repo/git/blobs")
         assert json == {"content": "stockscan write check\n", "encoding": "utf-8"}
         return Resp(self.blob)
 
 
+def repo_tok(fake, token):
+    return wf.RepoFile(token, repo="me/repo", branch="main", session=fake)
+
+
 def test_repo_check_ok_makes_no_commit():
     fake = FakeCheck()
     assert repo(fake).check() is None
-    assert fake.calls == [("GET", "/branches/main"), ("POST", "/git/blobs")]  # contents PUT 없음
+    assert fake.calls == [("GET", "/repos/me/repo/branches/main"), ("POST", "/repos/me/repo/git/blobs")]
 
 
 @pytest.mark.parametrize("branch, blob, text", [
@@ -212,3 +219,30 @@ def test_repo_check_ok_makes_no_commit():
     (200, 403, "쓰기 권한이 없습니다"), (200, 404, "쓰기 권한이 없습니다"), (200, 500, "HTTP 500")])
 def test_repo_check_problems(branch, blob, text):
     assert text in repo(FakeCheck(branch, blob)).check()
+
+
+def test_check_explains_classic_token_without_public_repo():
+    msg = repo_tok(FakeCheck(blob=404, scopes="gist"), "ghp_abc").check()
+    assert "public_repo 권한이 체크되어 있지 않습니다 (지금 권한: gist)" in msg
+    assert "클래식(ghp_)" in msg and "HTTP 404" in msg and "ghp_abc" not in msg
+    assert "다른 GitHub 계정" not in msg
+
+
+def test_check_explains_fine_grained_token():
+    msg = repo_tok(FakeCheck(blob=403), "github_pat_xyz").check()
+    assert "Contents 를 'Read and write'" in msg and "me/repo" in msg and "Fine-grained" in msg
+
+
+def test_check_explains_token_of_another_account():
+    msg = repo_tok(FakeCheck(blob=404, scopes="public_repo", login="someone"), "ghp_abc").check()
+    assert "다른 GitHub 계정(someone)" in msg and "public_repo 권한이 체크" not in msg
+
+
+def test_check_unknown_token_prefix():
+    msg = repo_tok(FakeCheck(blob=404), "abc").check()
+    assert "쓰기 권한이 없습니다" in msg and "복사가 잘못됐을 수 있음" in msg
+
+
+def test_token_kind():
+    assert [wf.token_kind(t) for t in ("ghp_x", "github_pat_x", "gho_x", "x")] == \
+        ["classic", "fine-grained", "other", "unknown"]

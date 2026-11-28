@@ -38,6 +38,21 @@ ETF_BRANDS = {"KODEX", "TIGER", "KBSTAR", "RISE", "ACE", "SOL", "HANARO", "KOSEF
               "TRUSTON", "VITA", "UNICORN", "1Q", "HK", "DAISHIN343", "마이다스"}
 
 
+TOKEN_KIND_LABEL = {"classic": "클래식(ghp_)", "fine-grained": "Fine-grained(github_pat_)",
+                    "other": "기타", "unknown": "알 수 없음 - ghp_ 나 github_pat_ 로 시작하지 않음, 복사가 잘못됐을 수 있음"}
+
+
+def token_kind(token: str) -> str:
+    """토큰 앞부분으로 종류를 판별 (값 자체는 쓰지 않음)."""
+    if token.startswith("ghp_"):
+        return "classic"
+    if token.startswith("github_pat_"):
+        return "fine-grained"
+    if token[:4] in ("gho_", "ghu_", "ghs_"):
+        return "other"
+    return "unknown"
+
+
 class StoreError(Exception):
     """파일 읽기/쓰기 실패."""
 
@@ -176,13 +191,43 @@ class RepoFile:
             return f"저장소 {self.repo} 에 브랜치 '{self.branch}' 가 없습니다 (Secrets 의 GITHUB_BRANCH 확인)"
         if r.status_code >= 400:
             return f"저장소를 확인하지 못했습니다 (HTTP {r.status_code})"
+        scopes = (getattr(r, "headers", None) or {}).get("X-OAuth-Scopes")
         r = self._req("POST", url=f"{API}/repos/{self.repo}/git/blobs",
                       json={"content": "stockscan write check\n", "encoding": "utf-8"})
         if r.status_code == 201:
             return None
         if r.status_code in (403, 404):
-            return "토큰에 저장소 쓰기 권한이 없습니다 (public_repo 또는 Contents: Read and write 필요)"
+            return self._why_no_write(scopes, r.status_code)
         return f"쓰기 권한을 확인하지 못했습니다 (HTTP {r.status_code})"
+
+    def _login(self) -> str | None:
+        """토큰 주인 계정 (모르면 None)."""
+        try:
+            r = self._req("GET", url=f"{API}/user")
+            return r.json().get("login") if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    def _why_no_write(self, scopes: str | None, status: int) -> str:
+        """쓰기가 거부된 이유를 토큰 종류·권한·계정으로 짐작해 고칠 방법과 함께 알려 준다 (토큰 값은 노출하지 않음)."""
+        kind = token_kind(self._token)
+        owner = self.repo.split("/")[0]
+        who = self._login()
+        reasons = []
+        if who and who.lower() != owner.lower():
+            reasons.append(f"토큰이 다른 GitHub 계정({who})의 것입니다. 저장소 주인({owner}) 계정으로 로그인해 새로 만드세요")
+        if kind == "classic":
+            have = [x.strip() for x in (scopes or "").split(",") if x.strip()]
+            if not {"repo", "public_repo"} & set(have):
+                reasons.append("클래식 토큰에 public_repo 권한이 체크되어 있지 않습니다 "
+                               f"(지금 권한: {', '.join(have) or '없음'})")
+        elif kind == "fine-grained":
+            reasons.append(f"Fine-grained 토큰은 Repository access 에서 'Only select repositories' 로 {self.repo} 를 "
+                           "고르고, Permissions → Contents 를 'Read and write' 로 해야 합니다 "
+                           "(기본값 'Public repositories (read-only)' 는 읽기만 됩니다)")
+        if not reasons:
+            reasons.append("토큰에 저장소 쓰기 권한이 없습니다 (public_repo 또는 Contents: Read and write 필요)")
+        return " / ".join(reasons) + f" [토큰 종류: {TOKEN_KIND_LABEL[kind]} · HTTP {status}]"
 
     def read(self) -> tuple[str | None, str | None]:
         """(파일 내용, sha). 파일이 없으면 (None, None)."""
