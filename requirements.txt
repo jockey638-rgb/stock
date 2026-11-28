@@ -1,5 +1,7 @@
-streamlit>=1.50
+streamlit>=1.67
 yfinance>=0.2.54
 pandas>=2.2
 numpy>=1.26
 plotly>=5.20
+requests>=2.31
+lxml>=5.0

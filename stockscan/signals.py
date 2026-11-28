@@ -61,9 +61,14 @@ class Analysis:
     invalidation: tuple[float, pd.Timestamp] | None
     frame: pd.DataFrame = field(repr=False)  # 지표가 붙은 일봉 (차트용)
     swings: dict[str, list[tuple[pd.Timestamp, float]]] = field(default_factory=dict, repr=False)
+    name: str = ""  # 표시용 종목명 (선택)
 
     def group_checks(self, group: str) -> list[Check]:
         return [c for c in self.checks if c.group == group]
+
+    @property
+    def title(self) -> str:
+        return f"{self.name} ({self.ticker})" if self.name and self.name != self.ticker else self.ticker
 
 
 # ───────────────────────── 보조 함수 ─────────────────────────
@@ -494,7 +499,7 @@ def _verdict(scores: dict[str, GroupScore], f: pd.DataFrame) -> tuple[str, str, 
 
 
 def analyze(df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = None,
-            vix: pd.Series | None = None, bench_name: str = "") -> Analysis:
+            vix: pd.Series | None = None, bench_name: str = "", name: str = "") -> Analysis:
     """일봉 OHLCV 를 분석한다.
 
     bench: 비교 지수 종가 Series (상대강도·시장 환경용, 없으면 해당 항목 판단 불가)
@@ -545,5 +550,5 @@ def analyze(df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = None,
     return Analysis(
         ticker=ticker, last_date=f.index[-1], last_close=close, checks=checks, scores=scores,
         verdict_code=code, verdict=text, notes=notes, weinstein=(wstage[0], wstage[1]),
-        context=ctx, invalidation=invalidation, frame=f, swings=swings,
+        context=ctx, invalidation=invalidation, frame=f, swings=swings, name=name,
     )

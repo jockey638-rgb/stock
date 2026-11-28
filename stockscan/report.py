@@ -22,7 +22,7 @@ def to_text(a: Analysis) -> str:
     lines: list[str] = []
     bar = "═" * 64
     lines += [bar,
-              f" {a.ticker}   기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}",
+              f" {a.title}   기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}",
               bar,
               f"▶ 종합 판단: {a.verdict}"]
     for n in a.notes:
@@ -48,6 +48,7 @@ def to_text(a: Analysis) -> str:
 def summary_row(a: Analysis) -> dict:
     return {
         "종목": a.ticker,
+        "이름": a.name or a.ticker,
         "기준일": a.last_date.strftime("%Y-%m-%d"),
         "종가": a.last_close,
         "판단": a.verdict,
@@ -65,6 +66,7 @@ def to_dict(a: Analysis) -> dict:
 
     return {
         "ticker": a.ticker,
+        "name": a.name,
         "date": a.last_date.strftime("%Y-%m-%d"),
         "close": num(a.last_close),
         "verdict_code": a.verdict_code,

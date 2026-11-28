@@ -45,12 +45,17 @@ def symbol_candidates(symbol: str) -> list[str]:
     """사용자 입력을 Yahoo 티커 후보로 바꾼다.
 
     6자리 숫자(국내 종목코드)는 코스피(.KS) → 코스닥(.KQ) 순서로 시도한다.
+    .KS/.KQ 가 붙어 있어도 시장을 옮긴 종목일 수 있어 반대쪽도 이어서 시도한다.
     """
     s = symbol.strip().upper()
     if not s:
         return []
     if _KR_CODE.match(s):
         return [f"{s}.KS", f"{s}.KQ"]
+    base, _, suffix = s.rpartition(".")
+    if suffix in ("KS", "KQ") and base:
+        other = "KQ" if suffix == "KS" else "KS"
+        return [s, f"{base}.{other}"]
     return [s]
 
 

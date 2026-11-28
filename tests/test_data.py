@@ -14,6 +14,10 @@ def test_symbol_candidates():
     assert symbol_candidates(" aapl ") == ["AAPL"]
     assert symbol_candidates("^ks11") == ["^KS11"]
     assert symbol_candidates("") == []
+    # 시장을 옮긴 종목 대비: 반대 시장도 이어서 시도
+    assert symbol_candidates("247540.KQ") == ["247540.KQ", "247540.KS"]
+    assert symbol_candidates("005930.ks") == ["005930.KS", "005930.KQ"]
+    assert symbol_candidates("BRK-B") == ["BRK-B"]
 
 
 def test_default_benchmark():
