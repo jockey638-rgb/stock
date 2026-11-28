@@ -102,3 +102,32 @@ def test_cli(monkeypatch, capsys, tmp_path):
     assert "✅ 부합" in out and "저점 신호" in out
     saved = pd.read_csv(out_csv)
     assert {"bottom", "rank", "ticker", "episode"} <= set(saved.columns)
+
+
+def test_most_bottom_day_is_recorded():
+    df, vix, bench, lp = v_shape()
+    ep = bt.evaluate(df, df.index[lp], ticker="TEST", name="합성", bench=bench, vix=vix)
+    tl = ep.timeline
+    assert ep.most_n == int(tl["bottom_n"].max()) and ep.most_n >= 4
+    assert tl.loc[ep.most_date, "bottom_n"] == ep.most_n
+    assert ep.most_ties == int((tl["bottom_n"] == ep.most_n).sum())
+    # 같은 개수 중에서는 점수가 가장 높은 날
+    same = tl[tl["bottom_n"] == ep.most_n]
+    assert tl.loc[ep.most_date, "bottom"] == same["bottom"].max()
+    assert "저점 신호 최다일" in bt.summary_row(ep)
+    assert "가장 많이 켜진 날" in bt.to_markdown(ep) and "가장 많이 켜진 날" in bt.to_text(ep)
+    top = bt.most_bottom_days(tl, top=3)
+    assert len(top) == 3 and list(top["bottom_n"]) == sorted(top["bottom_n"], reverse=True)
+
+
+def test_walk_forward_full_lookback_matches_current_analysis():
+    from stockscan.signals import analyze
+
+    df, vix, bench, lp = v_shape()
+    df = df.iloc[: lp + 30]
+    tl = bt.walk_forward(df, df.index[-10], df.index[-1], bench=bench, vix=vix,
+                         min_history=60, lookback=None)
+    a = analyze(df, bench=bench.loc[:df.index[-1]], vix=vix.loc[:df.index[-1]])
+    assert len(tl) == 10
+    assert tl["bottom"].iloc[-1] == a.scores["bottom"].score
+    assert tl["bottom_n"].iloc[-1] == a.scores["bottom"].passed

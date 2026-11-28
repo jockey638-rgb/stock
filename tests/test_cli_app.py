@@ -257,3 +257,18 @@ def test_backtest_view_runs(fake_yahoo):
     assert any("날짜아님" in w.value for w in at.warning)
     assert any("결과 요약" in m.value for m in at.markdown)
     assert len(at.expander) >= 3  # 판정 기준 + 종목별
+
+
+def test_recent_10_day_bottom_signal_button(fake_yahoo):
+    at = _app()
+    at = click(at, "📊 최근 10일 저점 신호 % 보기")
+    assert not at.exception, at.exception
+    table = next(d for d in at.dataframe if "변화" in d.value.columns)
+    df = table.value
+    date_cols = [c for c in df.columns if c not in ("이름", "변화")]
+    assert len(date_cols) == 10 and list(df["이름"]) == ["삼성전자", "KODEX 200", "SPDR S&P 500 ETF"]
+    # 값은 0~100 (%). 마지막 날 값이 현재 분석 점수와 같은지는 test_backtest 에서 확인
+    assert all(0 <= v <= 100 for c in date_cols for v in df[c].dropna())
+    assert df["변화"].str.endswith("%p").all()
+    at = click(at, "📊 최근 10일 저점 신호 % 숨기기")
+    assert not any("변화" in d.value.columns for d in at.dataframe)

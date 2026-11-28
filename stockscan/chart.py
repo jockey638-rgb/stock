@@ -162,14 +162,21 @@ def build_backtest_figure(ep, theme: str = "light") -> go.Figure:
             hovertemplate=f"{text}<br>%{{x|%Y-%m-%d}} · %{{y:,.2f}}<extra></extra>"), row=1, col=1)
 
     mark(ep.low_date, "실제 저점", c["down"], "triangle-up", "bottom center")
-    mark(ep.bottom_first, "저점 신호", c["ma20"], "circle", "top center")
+    if ep.most_date is not None and ep.most_date == ep.bottom_first:
+        mark(ep.bottom_first, "저점 신호(최다)", c["ma20"], "circle", "top center")
+    else:
+        mark(ep.bottom_first, "저점 신호", c["ma20"], "circle", "top center")
+        mark(ep.most_date, "저점 신호 최다", c["ma20"], "star", "bottom center")
     for k, sym in ((1, "diamond"), (2, "diamond"), (3, "star")):
         mark(ep.stage_dates.get(k), f"{k}단계", c["up"], sym, "top center")
     if ep.low_date is not None:
         fig.add_vline(x=ep.low_date, line=dict(color=c["ink2"], width=1, dash="dot"))
 
+    counts = (tl["bottom_n"].astype(int).astype(str) + "/" + tl["bottom_total"].astype(int).astype(str)
+              if "bottom_n" in tl else None)
     fig.add_trace(go.Scatter(x=tl.index, y=tl["bottom"] * 100, mode="lines", name="저점 신호 점수",
-                             line=dict(color=c["ma60"], width=1.6), hovertemplate="%{y:.0f}%",
+                             line=dict(color=c["ma60"], width=1.6), customdata=counts,
+                             hovertemplate="%{y:.0f}% · %{customdata}개" if counts is not None else "%{y:.0f}%",
                              showlegend=False), row=2, col=1)
     fig.add_hline(y=50, line=dict(color=c["axis"], width=1), row=2, col=1)
     fig.add_trace(go.Scatter(x=tl.index, y=tl["rank"], mode="lines", name="판단 단계",

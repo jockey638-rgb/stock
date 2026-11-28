@@ -37,15 +37,19 @@ def _sc(a, g: str) -> float:
 
 def walk_forward(df: pd.DataFrame, start, end, bench: pd.Series | None = None,
                  vix: pd.Series | None = None, ticker: str = "",
-                 min_history: int = 260) -> pd.DataFrame:
-    """start~end 의 각 거래일에 그날까지의 데이터로 analyze() 한 결과 표."""
+                 min_history: int = 260, lookback: int | None = LOOKBACK_BARS) -> pd.DataFrame:
+    """start~end 의 각 거래일에 그날까지의 데이터로 analyze() 한 결과 표.
+
+    lookback: 매일 쓰는 최근 봉 수. None 이면 그날까지의 데이터를 전부 쓴다
+              (분석 화면과 같은 데이터로 계산할 때).
+    """
     idx = df.index
     rows = []
     for p in np.flatnonzero((idx >= pd.Timestamp(start)) & (idx <= pd.Timestamp(end))):
         if p + 1 < min_history:
             continue
         d = idx[p]
-        sub = df.iloc[max(0, p + 1 - LOOKBACK_BARS): p + 1]
+        sub = df.iloc[: p + 1] if lookback is None else df.iloc[max(0, p + 1 - lookback): p + 1]
         b = bench.loc[:d] if bench is not None else None
         v = vix.loc[:d] if vix is not None else None
         a = analyze(sub, ticker=ticker, bench=b, vix=v)
@@ -56,8 +60,26 @@ def walk_forward(df: pd.DataFrame, start, end, bench: pd.Series | None = None,
             "verdict": a.verdict_code, "verdict_text": a.verdict,
             "rank": RANK.get(a.verdict_code, 0), "weinstein": a.weinstein[0],
             "bottom_hits": [c.label for c in a.group_checks("bottom") if c.passed],
+            "bottom_n": a.scores["bottom"].passed, "bottom_total": a.scores["bottom"].total,
         })
     return pd.DataFrame(rows).set_index("date") if rows else pd.DataFrame()
+
+
+def most_bottom_days(tl: pd.DataFrame, top: int = 5) -> pd.DataFrame:
+    """저점 신호가 많이 켜진 날 순서 (켜진 개수 → 가중 점수 → 먼저 온 날)."""
+    if tl.empty or "bottom_n" not in tl:
+        return pd.DataFrame()
+    t = tl.reset_index()
+    t = t.sort_values(["bottom_n", "bottom", "date"], ascending=[False, False, True])
+    return t.head(top).reset_index(drop=True)
+
+
+def _most_text(ep: "Episode") -> str:
+    if ep.most_date is None:
+        return "-"
+    ties = f" · 같은 개수 {ep.most_ties}일" if ep.most_ties > 1 else ""
+    return (f"{ep.most_date:%Y-%m-%d} ({_rel(ep, ep.most_date)}) · {ep.most_total}개 중 {ep.most_n}개"
+            f" · 점수 {float(ep.timeline.loc[ep.most_date, 'bottom']) * 100:.0f}%{ties}")
 
 
 @dataclass
@@ -74,6 +96,11 @@ class Episode:
     bottom_peak_date: pd.Timestamp | None = None
     bottom_first: pd.Timestamp | None = None  # 저점 근처에서 처음 50% 이상
     bottom_hits: list[str] = field(default_factory=list)
+    most_date: pd.Timestamp | None = None  # 분석 기간 중 저점 신호가 가장 많이 켜진 날
+    most_n: int = 0
+    most_total: int = 0
+    most_hits: list[str] = field(default_factory=list)
+    most_ties: int = 0  # 같은 개수였던 날 수
     bottom_verdict: str = ""
     # 상승 신호
     stage_dates: dict[int, pd.Timestamp | None] = field(default_factory=dict)
@@ -134,6 +161,12 @@ def evaluate(df: pd.DataFrame, target, ticker: str = "", name: str = "",
     hit = near.index[near["bottom"] >= BOTTOM_TH]
     ep.bottom_first = hit[0] if len(hit) else None
     ep.bottom_hits = list(tl.loc[ep.bottom_peak_date, "bottom_hits"])
+    most = most_bottom_days(tl, top=1)
+    if len(most):
+        best = most.iloc[0]
+        ep.most_date, ep.most_n, ep.most_total = best["date"], int(best["bottom_n"]), int(best["bottom_total"])
+        ep.most_hits = list(best["bottom_hits"])
+        ep.most_ties = int((tl["bottom_n"] == ep.most_n).sum())
     if ep.bottom_first is not None:
         ep.bottom_verdict = "부합"
     elif ep.bottom_peak >= 0.35:
@@ -200,6 +233,8 @@ def summary_row(ep: Episode) -> dict:
         row["저점 신호"] = row["상승 신호"] = f"⚠️ {ep.error}"
         return row
     row["저점 신호"] = f"{MARK[ep.bottom_verdict]} {ep.bottom_verdict} (최고 {ep.bottom_peak * 100:.0f}%)"
+    row["저점 신호 최다일"] = (f"{ep.most_date:%Y-%m-%d} · {ep.most_n}/{ep.most_total}개 · {_rel(ep, ep.most_date)}"
+                          if ep.most_date is not None else "-")
     row["상승 신호"] = f"{MARK[ep.up_verdict]} {ep.up_verdict}"
     for k in (1, 2, 3):
         d = ep.stage_dates.get(k)
@@ -219,6 +254,8 @@ def to_text(ep: Episode) -> str:
              f"({_d(ep.bottom_peak_date)}, {_rel(ep, ep.bottom_peak_date)})"
              + (f", 50% 첫 도달 {_d(ep.bottom_first)} ({_rel(ep, ep.bottom_first)})" if ep.bottom_first else ""),
              f"     켜진 항목: {', '.join(ep.bottom_hits) or '없음'}",
+             f"  저점 신호가 가장 많이 켜진 날: {_most_text(ep)}",
+             f"     켜진 항목: {', '.join(ep.most_hits) or '없음'}",
              f"  상승 신호: {MARK[ep.up_verdict]} {ep.up_verdict}"]
     for k in (1, 2, 3):
         d = ep.stage_dates.get(k)
@@ -244,6 +281,8 @@ def to_markdown(ep: Episode) -> str:
              f"({_d(ep.bottom_peak_date)}, {_rel(ep, ep.bottom_peak_date)})"
              + (f" · 50% 첫 도달 {_d(ep.bottom_first)} ({_rel(ep, ep.bottom_first)})" if ep.bottom_first else ""),
              f"  - 켜진 항목: {', '.join(ep.bottom_hits) or '없음'}",
+             f"- **저점 신호가 가장 많이 켜진 날**: {_most_text(ep)}",
+             f"  - 켜진 항목: {', '.join(ep.most_hits) or '없음'}",
              f"- **상승 신호 {MARK[ep.up_verdict]} {ep.up_verdict}**"]
     for k in (1, 2, 3):
         d = ep.stage_dates.get(k)
@@ -268,6 +307,8 @@ CRITERIA = """
   **❌ 불일치**: 저점 후 90거래일 안에 1단계도 없음
 - **1·2·3단계 칸**: 저점 후 몇 거래일 만에, 저점 대비 몇 % 오른 시점에 처음 나왔는지
 - **저점 전 헛신호**: 실제 저점 전 40거래일 안에 1단계 이상 판단이 나왔다가 가격이 더 내려간 횟수
+- **저점 신호 최다일**: 분석 기간(저점 40거래일 전 ~ 90거래일 후) 중 저점 신호 8개 가운데 가장 많이 켜진 날.
+  개수가 같으면 가중 점수가 높은 날, 그래도 같으면 먼저 온 날
 - 매일 '그날까지의 데이터만'(최근 3년) 써서 다시 계산하므로 미래 정보를 쓰지 않습니다.
 """
 

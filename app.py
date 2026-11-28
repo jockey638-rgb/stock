@@ -21,7 +21,7 @@ from stockscan import report
 from stockscan import watchlist_file as wf
 from stockscan.backtest import CRITERIA as BT_CRITERIA
 from stockscan.backtest import MARK as BT_MARK
-from stockscan.backtest import Episode, evaluate
+from stockscan.backtest import Episode, evaluate, walk_forward
 from stockscan.backtest import summary_row as bt_summary_row
 from stockscan.backtest import to_markdown as bt_markdown
 from stockscan.chart import build_backtest_figure, build_figure
@@ -492,8 +492,64 @@ def _pick_from_table() -> None:
         ss.detail_sel = tickers[rows[0]]
 
 
-def render_results(results: list[Analysis]) -> None:
+RECENT_DAYS = 10
+
+
+def recent_bottom_table(results: list[Analysis], opts: dict) -> tuple[pd.DataFrame, list[str]]:
+    """최근 10거래일 각 날짜에 그날까지의 데이터로 다시 계산한 저점 신호 점수(%)."""
+    period, market, bench_raw = opts["period"], opts["market"], opts["bench"]
+    vix = load_close("^VIX", period) if market else None
+    per = []
+    for a in results:
+        df = a.frame[["Open", "High", "Low", "Close", "Volume"]]
+        bench_t = bench_raw or default_benchmark(a.ticker)
+        bench = load_close(bench_t, period) if market and bench_t != a.ticker.upper() else None
+        start = df.index[max(0, len(df) - RECENT_DAYS)]
+        tl = walk_forward(df, start, df.index[-1], bench=bench, vix=vix, ticker=a.ticker,
+                          min_history=60, lookback=None)
+        per.append((a, tl))
+    dates = sorted({d for _, tl in per for d in tl.index})[-RECENT_DAYS:]
+    cols = [f"{d:%m-%d}" for d in dates]
+    rows = []
+    for a, tl in per:
+        row = {"이름": a.name or a.ticker}
+        vals = tl["bottom"].reindex(dates) * 100 if len(tl) else pd.Series(index=dates, dtype=float)
+        for c, v in zip(cols, vals):
+            row[c] = None if pd.isna(v) else int(round(float(v)))
+        s = tl["bottom"] * 100 if len(tl) else pd.Series(dtype=float)
+        row["변화"] = f"{s.iloc[-1] - s.iloc[0]:+.0f}%p" if len(s) > 1 else "-"
+        rows.append(row)
+    return pd.DataFrame(rows), cols
+
+
+def render_recent_bottom(results: list[Analysis], opts: dict) -> None:
+    sig = (tuple(a.ticker for a in results), tuple(f"{a.last_date:%Y%m%d}" for a in results),
+           opts["period"], opts["bench"], opts["market"])
+    data = ss.get("recent_bottom")
+    shown = data is not None and data[0] == sig
+    label = "📊 최근 10일 저점 신호 % 숨기기" if shown else "📊 최근 10일 저점 신호 % 보기"
+    if st.button(label, key="recent-bottom-btn"):
+        if shown:
+            ss.pop("recent_bottom", None)
+        else:
+            with st.spinner(f"최근 {RECENT_DAYS}거래일을 하루씩 다시 분석하는 중... ({len(results)}종목)"):
+                table, cols = recent_bottom_table(results, opts)
+            ss.recent_bottom = (sig, table, cols)
+        st.rerun()
+    if shown:
+        _, table, cols = data
+        st.caption("각 날짜에 **그날까지의 데이터만으로** 다시 계산한 저점 신호 점수입니다. "
+                   "50% 이상이면 '저점 구간 후보'. 변화 = 10거래일 전 대비 (%p).")
+        cfg = {c: st.column_config.ProgressColumn(c, format="%d%%", min_value=0, max_value=100,
+                                                  width="small") for c in cols}
+        cfg["변화"] = st.column_config.TextColumn("10일 변화", width="small")
+        st.dataframe(table, hide_index=True, width="stretch", column_config=cfg,
+                     column_order=["이름", "변화", *cols], key="recent_bottom_table")
+
+
+def render_results(results: list[Analysis], opts: dict) -> None:
     if len(results) == 1:
+        render_recent_bottom(results, opts)
         render_detail(results[0])
         return
     st.markdown(f"#### 요약 · {len(results)}종목")
@@ -505,6 +561,7 @@ def render_results(results: list[Analysis]) -> None:
                  column_order=("이름", "판단", "저점", "1단계", "2단계", "3단계", "종가",
                                "와인스타인", "기준일", "종목"),
                  column_config={"종가": st.column_config.NumberColumn(format="accounting")})
+    render_recent_bottom(results, opts)
     by = {a.ticker: a for a in results}
     if ss.get("detail_sel") not in by:
         ss.detail_sel = results[0].ticker
@@ -695,10 +752,12 @@ if source == "CSV 업로드":
         st.error(str(e))
         st.stop()
     o = ss.opt
+    opts = o
     results = analyze_jobs([(ss.csv_name.strip() or "CSV", "", df)], o["period"], o["bench"],
                            o["market"])
 else:
     committed = ss.get("committed")
+    opts = committed
     if not committed or not committed["tickers"]:
         st.info("왼쪽 메뉴의 **⭐ 내 종목 관리**에서 종목을 추가하고 **분석하기**를 누르세요. "
                 "(모바일은 왼쪽 위 ›› 메뉴)")
@@ -716,6 +775,6 @@ else:
                 st.caption(f)
 
 if results:
-    render_results(results)
+    render_results(results, opts)
     st.divider()
     st.caption(report.DISCLAIMER + " 기준값은 흔히 쓰는 경험칙이며 종목·시장에 따라 맞지 않을 수 있습니다.")
