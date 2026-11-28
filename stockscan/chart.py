@@ -137,3 +137,58 @@ def build_figure(a: Analysis, theme: str = "light", show_days: int = 260) -> go.
         fig.update_yaxes(range=[float(m.min()) - mpad, float(m.max()) + mpad], row=4, col=1)
     fig.update_yaxes(title_text="MACD", row=4, col=1)
     return fig
+
+
+STAGE_TICKS = ["하락·혼조", "저점 후보", "1단계", "2단계", "3단계"]
+
+
+def build_backtest_figure(ep, theme: str = "light") -> go.Figure:
+    """백테스트 한 구간: 종가(실제 저점·신호 표시) / 저점 신호 점수 / 판단 단계."""
+    c = PALETTE.get(theme, PALETTE["light"])
+    tl = ep.timeline
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                        row_heights=[0.56, 0.2, 0.24])
+    fig.add_trace(go.Scatter(x=tl.index, y=tl["close"], mode="lines", name="종가",
+                             line=dict(color=c["ink"], width=1.6), hovertemplate="%{y:,.2f}",
+                             showlegend=False), row=1, col=1)
+
+    def mark(d, text, color, symbol, pos):
+        if d is None or d not in tl.index:
+            return
+        fig.add_trace(go.Scatter(
+            x=[d], y=[tl.loc[d, "close"]], mode="markers+text", text=[text], textposition=pos,
+            textfont=dict(color=c["ink2"], size=11), name=text, showlegend=False,
+            marker=dict(size=11, color=color, symbol=symbol, line=dict(width=2, color="rgba(0,0,0,0)")),
+            hovertemplate=f"{text}<br>%{{x|%Y-%m-%d}} · %{{y:,.2f}}<extra></extra>"), row=1, col=1)
+
+    mark(ep.low_date, "실제 저점", c["down"], "triangle-up", "bottom center")
+    mark(ep.bottom_first, "저점 신호", c["ma20"], "circle", "top center")
+    for k, sym in ((1, "diamond"), (2, "diamond"), (3, "star")):
+        mark(ep.stage_dates.get(k), f"{k}단계", c["up"], sym, "top center")
+    if ep.low_date is not None:
+        fig.add_vline(x=ep.low_date, line=dict(color=c["ink2"], width=1, dash="dot"))
+
+    fig.add_trace(go.Scatter(x=tl.index, y=tl["bottom"] * 100, mode="lines", name="저점 신호 점수",
+                             line=dict(color=c["ma60"], width=1.6), hovertemplate="%{y:.0f}%",
+                             showlegend=False), row=2, col=1)
+    fig.add_hline(y=50, line=dict(color=c["axis"], width=1), row=2, col=1)
+    fig.add_trace(go.Scatter(x=tl.index, y=tl["rank"], mode="lines", name="판단 단계",
+                             line=dict(color=c["ma200"], width=1.6, shape="hv"),
+                             customdata=tl["verdict_text"], hovertemplate="%{customdata}<extra></extra>",
+                             showlegend=False), row=3, col=1)
+
+    fig.update_layout(height=560, margin=dict(l=8, r=8, t=16, b=8), hovermode="x unified",
+                      dragmode="pan", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    breaks = [dict(bounds=["sat", "mon"]), dict(values=_missing_days(tl.index))]
+    fig.update_xaxes(rangebreaks=breaks, showgrid=False, linecolor=c["axis"],
+                     tickfont=dict(color=c["ink2"]), showspikes=True, spikemode="across",
+                     spikethickness=1, spikecolor=c["ink2"], spikedash="solid")
+    fig.update_yaxes(gridcolor=c["grid"], zeroline=False, tickfont=dict(color=c["ink2"]),
+                     title_font=dict(color=c["ink2"], size=11))
+    hi = float(tl["close"].max())
+    fig.update_yaxes(title_text="종가", tickformat=",.0f" if hi >= 100 else ",.2f", row=1, col=1)
+    fig.update_yaxes(title_text="저점 점수", range=[0, 100], tickvals=[0, 50, 100], ticksuffix="%",
+                     row=2, col=1)
+    fig.update_yaxes(title_text="판단", range=[-0.3, 4.3], tickvals=list(range(5)),
+                     ticktext=STAGE_TICKS, row=3, col=1)
+    return fig

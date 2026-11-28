@@ -233,3 +233,27 @@ def test_password_protects_editing(fake_yahoo, fake_repo):
     at = click(at, "확인")
     assert at.session_state["unlocked"] is True
     assert any(b.key == "del-SPY" for b in at.button)
+
+
+def test_backtest_view_runs(fake_yahoo):
+    from streamlit.testing.v1 import AppTest
+    import streamlit as st
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    at = AppTest.from_file(APP, default_timeout=120)
+    at.session_state["view"] = "🧪 백테스트"
+    at.run()
+    assert not at.exception, at.exception
+    assert any("백테스트 실행" in i.value for i in at.info)
+    at.text_area(key="bt_symbols").set_value("SPY, 테스트전자, 없는종목")
+    at.text_input(key="bt_dates").set_value("2023-06-01, 날짜아님")
+    at = click(at.run(), "백테스트 실행")
+    assert not at.exception, at.exception
+    eps = at.session_state["bt_results"]
+    assert [e.ticker for e in eps] == ["SPY", "000001.KS"]
+    assert all(not e.error and e.low_date is not None for e in eps)
+    assert any("없는종목" in w.value for w in at.warning)
+    assert any("날짜아님" in w.value for w in at.warning)
+    assert any("결과 요약" in m.value for m in at.markdown)
+    assert len(at.expander) >= 3  # 판정 기준 + 종목별

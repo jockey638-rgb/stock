@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,12 @@ import streamlit as st
 
 from stockscan import report
 from stockscan import watchlist_file as wf
-from stockscan.chart import build_figure
+from stockscan.backtest import CRITERIA as BT_CRITERIA
+from stockscan.backtest import MARK as BT_MARK
+from stockscan.backtest import Episode, evaluate
+from stockscan.backtest import summary_row as bt_summary_row
+from stockscan.backtest import to_markdown as bt_markdown
+from stockscan.chart import build_backtest_figure, build_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
 from stockscan.signals import GROUPS, Analysis, _price, analyze
 from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many,
@@ -506,13 +512,107 @@ def render_results(results: list[Analysis]) -> None:
     render_detail(by[ss.detail_sel])
 
 
+# ───────────────────────── 백테스트 ─────────────────────────
+
+VIEW_MAIN, VIEW_BT = "📈 분석", "🧪 백테스트"
+ss.setdefault("bt_symbols", "QQQ, SOXX, SOXL, KODEX 200, SK하이닉스")
+ss.setdefault("bt_dates", "2025-04-07, 2026-07-27")
+for _k in ("bt_symbols", "bt_dates"):  # 다른 화면에 다녀와도 입력값 유지
+    ss[_k] = ss[_k]
+
+
+def _parse_dates(text: str) -> tuple[list[pd.Timestamp], list[str]]:
+    out, bad = [], []
+    for tok in re.split(r"[,\s]+", text.strip()):
+        if not tok:
+            continue
+        try:
+            out.append(pd.Timestamp(tok))
+        except (ValueError, TypeError):
+            bad.append(tok)
+    return out, bad
+
+
+def run_backtest() -> None:
+    listings, _ = universe()
+    found, missing = resolve_many(listings, ss.bt_symbols)
+    dates, bad = _parse_dates(ss.bt_dates)
+    ss.bt_missing = missing + [f"날짜 '{b}' (YYYY-MM-DD 형식)" for b in bad]
+    eps: list[Episode] = []
+    if found and dates:
+        total = len(found) * len(dates)
+        bar = st.progress(0.0, text=f"시세를 가져오는 중... ({len(found)}종목, 5년치)")
+        fetched = load_many([f.ticker for f in found], "5y")
+        vix = load_close("^VIX", "5y")
+        n = 0
+        for it, (sym, ticker, df, err) in zip(found, fetched):
+            name = it.name or ss.names.get(sym, "") or sym
+            if err:
+                eps += [Episode(ticker=sym, name=name, target=d, error=err) for d in dates]
+                n += len(dates)
+                continue
+            bench_t = default_benchmark(ticker)
+            bench = load_close(bench_t, "5y") if bench_t != ticker.upper() else None
+            for d in dates:
+                bar.progress(n / total, text=f"{name} · {d:%Y-%m} 저점 구간 분석 중... ({n + 1}/{total})")
+                eps.append(evaluate(df, d, ticker=ticker, name=name, bench=bench, vix=vix))
+                n += 1
+        bar.empty()
+    ss.bt_results = eps
+
+
+def render_backtest() -> None:
+    st.subheader("🧪 저점 구간 백테스트", anchor=False)
+    st.caption("입력한 날짜 앞뒤 15거래일 안의 최저 종가를 '실제 저점'으로 잡고, 저점 40거래일 전부터 "
+               "90거래일 후까지 매일 그날까지의 데이터만으로 다시 분석해 신호가 언제 나왔는지 확인합니다.")
+    if ss.pop("bt_run", False):
+        run_backtest()
+    eps = ss.get("bt_results")
+    if eps is None:
+        st.info("왼쪽에서 종목과 날짜를 확인하고 **백테스트 실행**을 누르세요. "
+                "종목 5개 × 날짜 2개 기준 1분 안팎 걸립니다.")
+        return
+    for m in ss.get("bt_missing", []):
+        st.warning(f"찾지 못함: {m}")
+    if not eps:
+        return
+    st.markdown("#### 결과 요약")
+    st.dataframe(pd.DataFrame([bt_summary_row(e) for e in eps]), hide_index=True, width="stretch")
+    with st.expander("판정 기준"):
+        st.markdown(BT_CRITERIA)
+    for ep in eps:
+        head = f"{ep.name} · {ep.label}"
+        if ep.error:
+            st.warning(f"{head}: {ep.error}")
+            continue
+        title = (f"{BT_MARK[ep.bottom_verdict]} 저점 · {BT_MARK[ep.up_verdict]} 상승 — {head} "
+                 f"(저점 {ep.low_date:%Y-%m-%d})")
+        with st.expander(title):
+            st.markdown(bt_markdown(ep))
+            st.plotly_chart(build_backtest_figure(ep, theme=theme_type()), theme="streamlit",
+                            config={"displayModeBar": False, "scrollZoom": False},
+                            key=f"bt-{ep.ticker}-{ep.label}")
+
+
 # ───────────────────────── 사이드바 ─────────────────────────
 
 with st.sidebar:
     st.header("설정")
-    source = st.segmented_control("데이터", ["Yahoo Finance", "CSV 업로드"],
-                                  default="Yahoo Finance", required=True)
+    view = st.segmented_control("화면", [VIEW_MAIN, VIEW_BT], default=VIEW_MAIN, required=True,
+                                key="view")
+    source = None
     upload = None
+    if view == VIEW_BT:
+        st.text_area("종목 (쉼표로 구분)", key="bt_symbols", height=80,
+                     help="이름·6자리 코드·티커 모두 됩니다")
+        st.text_input("저점 근처 날짜 (쉼표로 구분)", key="bt_dates",
+                      help="YYYY-MM-DD. 이 날짜 앞뒤 15거래일 안의 최저 종가를 실제 저점으로 잡습니다")
+        st.button("백테스트 실행", type="primary", width="stretch",
+                  on_click=lambda: ss.update(bt_run=True))
+        st.caption("시세는 5년치를 가져와 1시간 동안 캐시합니다. 결과는 다른 화면에 다녀와도 유지됩니다.")
+    else:
+        source = st.segmented_control("데이터", ["Yahoo Finance", "CSV 업로드"],
+                                      default="Yahoo Finance", required=True)
     if source == "Yahoo Finance":
         st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}")
         if ss.watch:
@@ -523,15 +623,16 @@ with st.sidebar:
         else:
             st.caption("비어 있습니다. 아래 버튼으로 종목을 추가하세요.")
         st.button("⭐ 내 종목 관리", width="stretch", on_click=_open_dialog, args=("manage",))
-    else:
+    elif source == "CSV 업로드":
         upload = st.file_uploader(
             "CSV 파일", type=["csv"],
             help="열: Date, Open, High, Low, Close, Volume (또는 일자, 시가, 고가, 저가, 종가, 거래량)",
         )
         st.text_input("표시할 이름", value="CSV", key="csv_name")
 
-    st.button("⚙️ 분석 옵션", width="stretch", on_click=_open_dialog, args=("options",))
-    st.caption(options_summary())
+    if view == VIEW_MAIN:
+        st.button("⚙️ 분석 옵션", width="stretch", on_click=_open_dialog, args=("options",))
+        st.caption(options_summary())
 
     if source == "Yahoo Finance":
         st.button("분석하기", type="primary", width="stretch", on_click=_commit,
@@ -542,7 +643,7 @@ with st.sidebar:
             st.toast("watchlist.txt 에 저장했습니다", icon="✅")
         if ss.get("unknown_lines"):
             st.warning("watchlist.txt 에서 알아보지 못한 줄: " + ", ".join(ss.unknown_lines))
-    else:
+    elif source == "CSV 업로드":
         if st.button("CSV 분석하기", type="primary", width="stretch", disabled=upload is None):
             ss.csv_ran = True
 
@@ -551,7 +652,7 @@ with st.sidebar:
 
 if ss.get("dialog") == "manage" and source == "Yahoo Finance":
     manage_dialog()
-elif ss.get("dialog") == "options":
+elif ss.get("dialog") == "options" and view == VIEW_MAIN:
     options_dialog()
 
 # 앱을 열면 내 종목을 한 번 자동으로 분석
@@ -563,6 +664,10 @@ if source == "Yahoo Finance" and "committed" not in ss and ss.watch:
 st.title("주식·ETF 저점 / 상승 전환 스캐너", anchor=False)
 st.caption("기술적 지표로 '저점 신호(매도세 소진)'와 '상승 전환 1~3단계'를 점검합니다. "
            "투자 조언이 아니며, 밸류에이션·실적·매크로는 별도로 확인하세요.")
+
+if view == VIEW_BT:
+    render_backtest()
+    st.stop()
 
 
 def analyze_jobs(jobs: list[tuple[str, str, pd.DataFrame]], period: str, bench_raw: str,
