@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import unicodedata
 from dataclasses import dataclass
 
@@ -75,6 +76,18 @@ BUILTIN: tuple[Listing, ...] = (
     _l("259960.KS", "크래프톤", "코스피", "주식"),
     _l("352820.KS", "하이브", "코스피", "주식", "hybe"),
     _l("323410.KS", "카카오뱅크", "코스피", "주식"),
+    _l("009150.KS", "삼성전기", "코스피", "주식"),
+    _l("011070.KS", "LG이노텍", "코스피", "주식", "엘지이노텍"),
+    _l("298040.KS", "효성중공업", "코스피", "주식"),
+    _l("267260.KS", "HD현대일렉트릭", "코스피", "주식", "현대일렉트릭"),
+    _l("103590.KS", "일진전기", "코스피", "주식"),
+    _l("003230.KS", "삼양식품", "코스피", "주식"),
+    _l("090430.KS", "아모레퍼시픽", "코스피", "주식", "아모레"),
+    _l("278470.KS", "에이피알", "코스피", "주식", "apr"),
+    _l("483650.KS", "달바글로벌", "코스피", "주식", "달바"),
+    _l("079550.KS", "LIG디펜스앤에어로스페이스", "코스피", "주식", "LIG넥스원", "LIG D&A", "엘아이지"),
+    _l("058470.KQ", "리노공업", "코스닥", "주식"),
+    _l("095340.KQ", "ISC", "코스닥", "주식", "아이에스시"),
     _l("247540.KQ", "에코프로비엠", "코스닥", "주식"),
     _l("086520.KQ", "에코프로", "코스닥", "주식"),
     _l("196170.KQ", "알테오젠", "코스닥", "주식"),
@@ -284,6 +297,60 @@ def search_local(listings, query: str, limit: int = 12) -> list[Listing]:
         scored.append((score, len(it.name), i, it))
     scored.sort(key=lambda x: x[:3])
     return [x[3] for x in scored[:limit]]
+
+
+_SPLIT = re.compile(r"[,\n;·\t、，]+")
+_TICKER_LIKE = re.compile(r"^\^?[A-Z0-9]{1,6}([.\-][A-Z0-9]{1,4})?$")  # AAPL, BRK-B, ^KS11, 005930.KS
+
+
+def resolve_one(listings, token: str) -> Listing | None:
+    """이름·코드·티커 하나를 정확히 일치하는 종목으로 바꾼다 (부분 일치는 하지 않음)."""
+    q = _norm(token)
+    if not q:
+        return None
+    for it in listings:
+        if q in (it.code.lower(), it.ticker.lower()):
+            return it
+    for it in listings:
+        if q == _norm(it.name) or q in (_norm(a) for a in it.aliases):
+            return it
+    raw = token.strip().upper()
+    if raw.isdigit() and len(raw) == 6:  # 목록에 없는 국내 코드도 허용 (시장은 분석 때 자동 판별)
+        return Listing(raw, "", "", "주식")
+    if raw.isascii() and _TICKER_LIKE.match(raw):  # 해외 티커로 보고 그대로 추가
+        return Listing(raw, "", "", "")
+    return None
+
+
+def resolve_many(listings, text: str) -> tuple[list[Listing], list[str]]:
+    """쉼표·줄바꿈으로 구분한 여러 종목을 찾는다. (찾은 종목, 못 찾은 입력)
+
+    '삼성전기 LG이노텍' 처럼 띄어쓰기로만 나눈 경우도 각각 찾아 본다.
+    """
+    found: list[Listing] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+
+    def push(it: Listing) -> None:
+        if it.ticker not in seen:
+            seen.add(it.ticker)
+            found.append(it)
+
+    for token in (t.strip() for t in _SPLIT.split(text or "")):
+        if not token:
+            continue
+        hit = resolve_one(listings, token)
+        if hit is not None:
+            push(hit)
+            continue
+        parts = token.split()
+        hits = [resolve_one(listings, p) for p in parts] if len(parts) > 1 else []
+        if hits and all(h is not None for h in hits):
+            for h in hits:
+                push(h)
+        else:
+            missing.append(token)
+    return found, missing
 
 
 _YAHOO_KIND = {"EQUITY": "주식", "ETF": "ETF", "INDEX": "지수"}

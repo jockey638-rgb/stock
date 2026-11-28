@@ -5,7 +5,7 @@ import pytest
 from stockscan.data import DataError
 from stockscan import universe as uv
 from stockscan.universe import (BUILTIN, Listing, merge, parse_kind_html, parse_naver_etf_json,
-                                search_local)
+                                resolve_many, resolve_one, search_local)
 
 KIND_HTML = """
 <html><head><meta http-equiv="Content-Type" content="text/html; charset=EUC-KR"></head><body>
@@ -142,3 +142,27 @@ def test_search_yahoo_failure(monkeypatch):
     monkeypatch.setattr(yfinance, "Search", boom)
     with pytest.raises(DataError):
         uv.search_yahoo("apple")
+
+
+def test_resolve_many_names_codes_aliases():
+    found, missing = resolve_many(BUILTIN, "삼성전기, lg이노텍\n리노공업; 095340 · LIG넥스원, apple, 없는회사")
+    assert [f.ticker for f in found] == ["009150.KS", "011070.KS", "058470.KQ", "095340.KQ",
+                                         "079550.KS", "AAPL"]
+    assert missing == ["없는회사"]
+
+
+def test_resolve_many_space_separated_and_dedupe():
+    found, missing = resolve_many(BUILTIN, "삼성전기 LG이노텍 삼성전기, KODEX 200")
+    assert [f.ticker for f in found] == ["009150.KS", "011070.KS", "069500.KS"]
+    assert missing == []
+
+
+def test_resolve_one_raw_tickers_and_codes():
+    assert resolve_one(BUILTIN, "brk-b").ticker == "BRK-B"
+    assert resolve_one(BUILTIN, "^n225").ticker == "^N225"
+    assert resolve_one(BUILTIN, "msft").ticker == "MSFT"
+    unknown_code = resolve_one(BUILTIN, "123456")
+    assert unknown_code.ticker == "123456" and unknown_code.name == ""
+    assert resolve_one(BUILTIN, "PLTRX").ticker == "PLTRX"  # 목록에 없어도 티커 형태면 허용
+    assert resolve_one(BUILTIN, "samsungelectronics") is None  # 티커 형태가 아닌 영문 단어
+    assert resolve_one(BUILTIN, "") is None

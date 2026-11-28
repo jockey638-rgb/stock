@@ -112,7 +112,7 @@ def test_manage_dialog_search_add_move_remove_undo(fake_yahoo):
     assert any(b.key == "dlg-add-AAPL" for b in at.button)
 
     # 직접 입력 (6자리 코드는 내장 목록의 티커로 바뀜)
-    at.text_input(key="dlg_direct").set_value("000660").run()
+    at.text_area(key="dlg_direct").set_value("000660").run()
     next(b for b in at.button if b.key == "dlg-direct-add").click().run()
     assert "000660.KS" in at.session_state["watch"]
 
@@ -182,3 +182,34 @@ def test_remote_failure_falls_back_to_browser(fake_yahoo, monkeypatch):
     assert not at.exception, at.exception
     assert at.session_state["mode"] == "browser"
     assert any("영구 저장소 연결 실패" in c.value for c in at.caption)
+
+
+TOSS_LIST = ("삼성전기, LG이노텍, 효성중공업, HD현대일렉트릭, 일진전기, 삼양식품, 아모레퍼시픽, "
+             "에이피알, 달바글로벌, 리노공업, ISC, LIG디펜스앤에어로스페이스")
+
+
+def test_bulk_add_by_names_with_undo(fake_yahoo):
+    at = click(_app(), "⭐ 내 종목 관리")
+    at.text_area(key="dlg_direct").set_value(TOSS_LIST + ", 삼성전자, 없는종목명").run()
+    next(b for b in at.button if b.key == "dlg-direct-add").click().run()
+    assert not at.exception, at.exception
+    w = at.session_state["watch"]
+    assert len(w) == 3 + 12
+    assert w[3:] == ["009150.KS", "011070.KS", "298040.KS", "267260.KS", "103590.KS", "003230.KS",
+                     "090430.KS", "278470.KS", "483650.KS", "058470.KQ", "095340.KQ", "079550.KS"]
+    assert at.session_state["names"]["079550.KS"] == "LIG디펜스앤에어로스페이스"
+    assert any("12개 추가" in s.value for s in at.success)
+    assert any("없는종목명" in x.value for x in at.warning)
+    assert any("이미 있는 종목 1개" in c.value for c in at.caption)
+    # 한 번에 되돌리기
+    next(b for b in at.button if b.key == "dlg-undo").click().run()
+    assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
+
+
+def test_bulk_add_respects_limit(fake_yahoo):
+    at = click(_app(), "⭐ 내 종목 관리")
+    codes = ", ".join(f"{i:06d}" for i in range(100001, 100030))  # 29개
+    at.text_area(key="dlg_direct").set_value(codes).run()
+    next(b for b in at.button if b.key == "dlg-direct-add").click().run()
+    assert len(at.session_state["watch"]) == 20
+    assert any("넣지 못했습니다" in x.value for x in at.warning)

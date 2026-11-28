@@ -17,8 +17,8 @@ from stockscan import report
 from stockscan.chart import build_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
 from stockscan.signals import GROUPS, Analysis, _price, analyze
-from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, search_local,
-                                search_yahoo)
+from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many,
+                                search_local, search_yahoo)
 from stockscan.watchlist_store import GistStore, StoreError, clean_items
 from stockscan.web_storage import browser_store, loaded_value
 
@@ -29,7 +29,6 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 MAX_ITEMS = 20
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
-BUILTIN_BY_CODE = {it.code: it for it in BUILTIN}
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -210,18 +209,34 @@ def _add(ticker: str, name: str) -> None:
 
 
 def _add_direct() -> None:
-    raw = str(ss.get("dlg_direct", "")).strip().upper()
+    """이름·코드·티커 여러 개를 한 번에 추가 (쉼표·줄바꿈 구분)."""
+    text = str(ss.get("dlg_direct", ""))
     ss.dlg_direct = ""
-    if not raw:
+    if not text.strip():
         return
-    if raw.isdigit() and len(raw) == 6 and raw in BUILTIN_BY_CODE:
-        raw = BUILTIN_BY_CODE[raw].ticker
-    builtin = BUILTIN_BY_TICKER.get(raw)
-    _add(raw, builtin.name if builtin else ss.names.get(raw, ""))
+    listings, _ = universe()
+    found, missing = resolve_many(listings, text)
+    before = list(ss.watch)
+    w, added, dup, over = list(ss.watch), [], 0, []
+    for it in found:
+        if it.ticker in w:
+            dup += 1
+        elif len(w) >= MAX_ITEMS:
+            over.append(it.name or it.ticker)
+        else:
+            w.append(it.ticker)
+            if it.name:
+                ss.names[it.ticker] = it.name
+            added.append(it.name or it.ticker)
+    if added:
+        ss.watch = w
+        ss.undo = (before, f"방금 추가한 {len(added)}개")
+        _persist()
+    ss.add_result = {"added": added, "dup": dup, "over": over, "missing": missing}
 
 
 def _remove(ticker: str) -> None:
-    ss.undo = (list(ss.watch), name_of(ticker))
+    ss.undo = (list(ss.watch), f"방금 지운 '{name_of(ticker)}'")
     ss.watch = [t for t in ss.watch if t != ticker]
     _persist()
 
@@ -319,20 +334,31 @@ def manage_dialog() -> None:
                           on_click=_add, args=(it.ticker, it.name), disabled=added,
                           width="stretch")
         else:
-            st.caption("검색 결과가 없습니다. 아래 '티커 직접 입력'을 써 보세요.")
+            st.caption("검색 결과가 없습니다. 아래 '이름·코드로 추가'를 써 보세요.")
         for n in notes:
             st.caption(f"⚠️ {n}")
-    with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
-        st.text_input("티커 직접 입력", key="dlg_direct", placeholder="예: AAPL, 005930, ^KS11",
-                      width="stretch")
-        st.button("추가", key="dlg-direct-add", on_click=_add_direct)
+    st.text_area("이름·코드로 추가 (여러 개는 쉼표나 줄바꿈으로 구분)", key="dlg_direct", height=90,
+                 placeholder="예: 삼성전기, LG이노텍, 리노공업, 005930, AAPL")
+    st.button("추가", key="dlg-direct-add", on_click=_add_direct, width="stretch")
     if ss.get("flash"):
         st.warning(ss.pop("flash"))
+    res = ss.pop("add_result", None)
+    if res:
+        if res["added"]:
+            st.success(f"{len(res['added'])}개 추가: " + ", ".join(res["added"]))
+        if res["dup"]:
+            st.caption(f"이미 있는 종목 {res['dup']}개는 건너뛰었습니다.")
+        if res["over"]:
+            st.warning(f"최대 {MAX_ITEMS}개라서 {len(res['over'])}개는 넣지 못했습니다: "
+                       + ", ".join(res["over"]))
+        if res["missing"]:
+            st.warning("찾지 못한 종목: " + ", ".join(res["missing"])
+                       + " · 이름을 정확히 쓰거나 6자리 코드로 넣어 보세요.")
 
     st.divider()
     st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}")
     if "undo" in ss:
-        st.button(f"↩︎ 방금 지운 '{ss.undo[1]}' 되돌리기", key="dlg-undo", on_click=_undo)
+        st.button(f"↩︎ {ss.undo[1]} 되돌리기", key="dlg-undo", on_click=_undo)
     if not ss.watch:
         st.caption("비어 있습니다. 위에서 검색해 추가하세요.")
     last = len(ss.watch) - 1
