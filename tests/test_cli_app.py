@@ -8,16 +8,17 @@ import pandas as pd
 import pytest
 
 from stockscan import universe
+from stockscan import watchlist_file as wf
 from stockscan.__main__ import main
 from stockscan.data import YahooSource
-from stockscan.watchlist_store import GistStore
 from helpers import from_returns, uptrend
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
+DEFAULT_TXT = "005930.KS 삼성전자\n069500.KS KODEX 200\nSPY SPDR S&P 500 ETF\n"
 
 
 @pytest.fixture
-def fake_yahoo(monkeypatch):
+def fake_yahoo(monkeypatch, tmp_path):
     def history(self, symbol, period="3y"):
         if symbol == "^VIX":
             return from_returns(np.zeros(600), start=20.0)
@@ -32,23 +33,30 @@ def fake_yahoo(monkeypatch):
     monkeypatch.setattr(universe, "fetch_korean_listings", korean)
     monkeypatch.setattr(universe, "search_yahoo",
                         lambda q, limit=8: [universe.Listing("AAPL", "Apple Inc.", "NASDAQ", "주식")])
+    # 앱이 읽는 watchlist.txt 를 테스트용 임시 파일로
+    path = tmp_path / "watchlist.txt"
+    path.write_text(DEFAULT_TXT, encoding="utf-8")
+    monkeypatch.setenv("STOCKSCAN_WATCHLIST", str(path))
+    return path
 
 
 @pytest.fixture
-def fake_gist(monkeypatch):
-    """GistStore 를 메모리 저장소로 바꾼다. 반환값 dict 의 'items' 가 저장 내용."""
-    saved: dict = {"items": None, "saves": 0}
+def fake_repo(monkeypatch):
+    """GitHub 의 watchlist.txt 를 메모리로 흉내 낸다."""
+    state = {"text": DEFAULT_TXT, "writes": 0, "fail_read": None}
 
-    def load(self):
-        return None if saved["items"] is None else [dict(i) for i in saved["items"]]
+    def read(self):
+        if state["fail_read"]:
+            raise wf.StoreError(state["fail_read"])
+        return state["text"], "sha"
 
-    def save(self, items):
-        saved["items"] = [dict(i) for i in items]
-        saved["saves"] += 1
+    def write(self, text, message=""):
+        state["text"] = text
+        state["writes"] += 1
 
-    monkeypatch.setattr(GistStore, "load", load)
-    monkeypatch.setattr(GistStore, "save", save)
-    return saved
+    monkeypatch.setattr(wf.RepoFile, "read", read)
+    monkeypatch.setattr(wf.RepoFile, "write", write)
+    return state
 
 
 def test_cli_csv(tmp_path, capsys):
@@ -78,87 +86,143 @@ def _app(secrets: dict | None = None):
     return at.run()
 
 
-def click(at, label):
-    btn = next((b for b in at.button if b.label == label), None)
-    assert btn is not None, [b.label for b in at.button]
+def click(at, label=None, key=None):
+    btn = next((b for b in at.button if (key and b.key == key) or (label and b.label == label)), None)
+    assert btn is not None, [(b.label, b.key) for b in at.button]
     return btn.click().run()
 
 
-def test_app_initial_screen(fake_yahoo):
+def test_app_opens_with_file_and_auto_analyzes(fake_yahoo):
     at = _app()
     assert not at.exception, at.exception
     assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
-    assert any("내 종목 관리" in i.value for i in at.info)
-    assert any("이 브라우저에만" in c.value for c in at.caption)
+    assert any("요약 · 3종목" in m.value for m in at.markdown)
+    assert at.selectbox(key="detail_sel").value == "005930.KS"
+    assert any("읽기 전용" in c.value for c in at.caption)
 
 
-def test_app_analyze_default_list(fake_yahoo):
-    at = click(_app(), "분석하기")
+def test_detail_selection_switches_chart(fake_yahoo):
+    at = _app()
+    at.selectbox(key="detail_sel").set_value("SPY").run()
     assert not at.exception, at.exception
-    assert not at.error, [e.value for e in at.error]
-    assert [t.label for t in at.tabs] == ["삼성전자", "KODEX 200", "SPDR S&P 50…"]
+    assert any("SPDR S&P 500 ETF (SPY)" in s.value for s in at.subheader)
+
+
+def test_name_only_lines_and_unknown_lines(fake_yahoo):
+    fake_yahoo.write_text("리노공업\n테스트전자\nKODEX 200\n없는종목\nNOPE1 실패종목\n", encoding="utf-8")
+    at = _app()
+    assert not at.exception, at.exception
+    assert at.session_state["watch"] == ["058470.KQ", "000001.KS", "069500.KS", "NOPE1"]
+    assert any("없는종목" in w.value for w in at.warning)
+    assert any("가져오지 못한 종목 1개" in e.label for e in at.expander)  # NOPE1
 
 
 def test_manage_dialog_search_add_move_remove_undo(fake_yahoo):
     at = click(_app(), "⭐ 내 종목 관리")
     assert not at.exception, at.exception
     at.text_input(key="dlg_query").set_value("테스트").run()
-    next(b for b in at.button if b.key == "dlg-add-000001.KS").click().run()
+    at = click(at, key="dlg-add-000001.KS")
     assert at.session_state["watch"][-1] == "000001.KS"
     assert at.session_state["names"]["000001.KS"] == "테스트전자"
 
-    # 영문 검색은 Yahoo 결과도 합쳐서 보여 줌
     at.text_input(key="dlg_query").set_value("apple").run()
     assert any(b.key == "dlg-add-AAPL" for b in at.button)
 
-    # 직접 입력 (6자리 코드는 내장 목록의 티커로 바뀜)
     at.text_area(key="dlg_direct").set_value("000660").run()
-    next(b for b in at.button if b.key == "dlg-direct-add").click().run()
+    at = click(at, key="dlg-direct-add")
     assert "000660.KS" in at.session_state["watch"]
 
-    next(b for b in at.button if b.key == "up-000001.KS").click().run()
+    at = click(at, key="up-000001.KS")
     w = at.session_state["watch"]
     assert w.index("000001.KS") < w.index("SPY")
 
-    next(b for b in at.button if b.key == "del-069500.KS").click().run()
+    at = click(at, key="del-069500.KS")
     assert "069500.KS" not in at.session_state["watch"]
-    next(b for b in at.button if b.key == "dlg-undo").click().run()
+    at = click(at, key="dlg-undo")
     assert "069500.KS" in at.session_state["watch"]
     assert not at.exception, at.exception
 
 
+def test_close_without_token_keeps_changes_but_warns(fake_yahoo):
+    at = click(_app(), "⭐ 내 종목 관리")
+    at = click(at, key="del-SPY")
+    at = click(at, key="dlg-done")
+    assert at.session_state["dialog"] is None
+    assert at.session_state["watch"] == ["005930.KS", "069500.KS"]
+    assert any("GITHUB_TOKEN 이 없어" in c.value for c in at.caption)
+    assert fake_yahoo.read_text(encoding="utf-8") == DEFAULT_TXT  # 로컬 파일은 건드리지 않음
+
+
+TOSS_LIST = ("삼성전기, LG이노텍, 효성중공업, HD현대일렉트릭, 일진전기, 삼양식품, 아모레퍼시픽, "
+             "에이피알, 달바글로벌, 리노공업, ISC, LIG디펜스앤에어로스페이스")
+
+
+def test_bulk_add_by_names_with_undo(fake_yahoo):
+    at = click(_app(), "⭐ 내 종목 관리")
+    at.text_area(key="dlg_direct").set_value(TOSS_LIST + ", 삼성전자, 없는종목명").run()
+    at = click(at, key="dlg-direct-add")
+    assert not at.exception, at.exception
+    w = at.session_state["watch"]
+    assert w[3:] == ["009150.KS", "011070.KS", "298040.KS", "267260.KS", "103590.KS", "003230.KS",
+                     "090430.KS", "278470.KS", "483650.KS", "058470.KQ", "095340.KQ", "079550.KS"]
+    assert any("12개 추가" in s.value for s in at.success)
+    assert any("없는종목명" in x.value for x in at.warning)
+    assert any("이미 있는 종목 1개" in c.value for c in at.caption)
+    at = click(at, key="dlg-undo")
+    assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
+
+
+def test_bulk_add_respects_limit_of_50(fake_yahoo):
+    at = click(_app(), "⭐ 내 종목 관리")
+    codes = ", ".join(f"{i:06d}" for i in range(100001, 100061))  # 60개
+    at.text_area(key="dlg_direct").set_value(codes).run()
+    at = click(at, key="dlg-direct-add")
+    assert len(at.session_state["watch"]) == 50
+    assert any("넣지 못했습니다" in x.value and "13개" in x.value for x in at.warning)
+
+
 def test_options_dialog_applies_and_reanalyzes(fake_yahoo):
-    at = click(_app(), "분석하기")
-    at = click(at, "⚙️ 분석 옵션")
-    at.selectbox[0].set_value("5y").run()
-    at.checkbox[0].uncheck().run()
+    at = click(_app(), "⚙️ 분석 옵션")
+    next(s for s in at.selectbox if s.label == "기간").set_value("5y").run()
+    next(c for c in at.checkbox if c.label.startswith("시장 지표")).uncheck().run()
     at = click(at, "적용")
     assert not at.exception, at.exception
     assert at.session_state["opt"] == {"period": "5y", "bench": "", "market": False}
     assert at.session_state["committed"]["period"] == "5y"
     assert any("기간 5년" in c.value and "안 씀" in c.value for c in at.caption)
-    # 옵션 팝업을 닫은 뒤에도 값이 유지됨 (다른 버튼을 눌러 다시 그려도)
     at = click(at, "분석하기")
     assert at.session_state["opt"]["period"] == "5y"
 
 
-def test_permanent_storage_roundtrip(fake_yahoo, fake_gist):
+def test_repo_mode_saves_txt_on_close(fake_yahoo, fake_repo):
     secrets = {"GITHUB_TOKEN": "tok"}
     at = _app(secrets)
-    assert at.session_state["mode"] == "remote"
-    assert any("영구 저장 중" in c.value for c in at.caption)
+    assert any("GitHub 에 자동 저장" in c.value for c in at.caption)
     at = click(at, "⭐ 내 종목 관리")
-    next(b for b in at.button if b.key == "del-SPY").click().run()
-    assert fake_gist["items"] == [{"t": "005930.KS", "n": "삼성전자"}, {"t": "069500.KS", "n": "KODEX 200"}]
-
-    # 새 세션(다른 기기)에서 열어도 같은 목록이 불러와지고 자동 분석됨
+    at = click(at, key="del-SPY")
+    at.text_area(key="dlg_direct").set_value("리노공업").run()
+    at = click(at, key="dlg-direct-add")
+    assert fake_repo["writes"] == 0  # 팝업을 닫기 전에는 저장하지 않음
+    at = click(at, key="dlg-done")
+    assert fake_repo["writes"] == 1
+    assert "058470.KQ 리노공업" in fake_repo["text"] and "SPY" not in fake_repo["text"]
+    # 다른 기기(새 세션)에서도 같은 목록
     at2 = _app(secrets)
-    assert not at2.exception, at2.exception
-    assert at2.session_state["watch"] == ["005930.KS", "069500.KS"]
-    assert [t.label for t in at2.tabs] == ["삼성전자", "KODEX 200"]
+    assert at2.session_state["watch"] == ["005930.KS", "069500.KS", "058470.KQ"]
+    # 바뀐 게 없으면 다시 저장하지 않음
+    at2 = click(click(at2, "⭐ 내 종목 관리"), key="dlg-done")
+    assert fake_repo["writes"] == 1
 
 
-def test_password_protects_editing(fake_yahoo, fake_gist):
+def test_repo_read_failure_uses_deployed_file(fake_yahoo, fake_repo):
+    fake_repo["fail_read"] = "GitHub 토큰이 올바르지 않거나 만료되었습니다"
+    at = _app({"GITHUB_TOKEN": "bad"})
+    assert not at.exception, at.exception
+    assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
+    assert any("배포된 파일을 사용 중" in c.value for c in at.caption)
+
+
+def test_password_protects_editing(fake_yahoo, fake_repo):
     secrets = {"GITHUB_TOKEN": "tok", "APP_PASSWORD": "1234"}
     at = click(_app(secrets), "⭐ 내 종목 관리")
     assert not any(b.key and str(b.key).startswith("del-") for b in at.button)
@@ -169,47 +233,3 @@ def test_password_protects_editing(fake_yahoo, fake_gist):
     at = click(at, "확인")
     assert at.session_state["unlocked"] is True
     assert any(b.key == "del-SPY" for b in at.button)
-
-
-def test_remote_failure_falls_back_to_browser(fake_yahoo, monkeypatch):
-    from stockscan.watchlist_store import StoreError
-
-    def broken(self):
-        raise StoreError("GitHub 토큰이 올바르지 않거나 만료되었습니다")
-
-    monkeypatch.setattr(GistStore, "load", broken)
-    at = _app({"GITHUB_TOKEN": "bad"})
-    assert not at.exception, at.exception
-    assert at.session_state["mode"] == "browser"
-    assert any("영구 저장소 연결 실패" in c.value for c in at.caption)
-
-
-TOSS_LIST = ("삼성전기, LG이노텍, 효성중공업, HD현대일렉트릭, 일진전기, 삼양식품, 아모레퍼시픽, "
-             "에이피알, 달바글로벌, 리노공업, ISC, LIG디펜스앤에어로스페이스")
-
-
-def test_bulk_add_by_names_with_undo(fake_yahoo):
-    at = click(_app(), "⭐ 내 종목 관리")
-    at.text_area(key="dlg_direct").set_value(TOSS_LIST + ", 삼성전자, 없는종목명").run()
-    next(b for b in at.button if b.key == "dlg-direct-add").click().run()
-    assert not at.exception, at.exception
-    w = at.session_state["watch"]
-    assert len(w) == 3 + 12
-    assert w[3:] == ["009150.KS", "011070.KS", "298040.KS", "267260.KS", "103590.KS", "003230.KS",
-                     "090430.KS", "278470.KS", "483650.KS", "058470.KQ", "095340.KQ", "079550.KS"]
-    assert at.session_state["names"]["079550.KS"] == "LIG디펜스앤에어로스페이스"
-    assert any("12개 추가" in s.value for s in at.success)
-    assert any("없는종목명" in x.value for x in at.warning)
-    assert any("이미 있는 종목 1개" in c.value for c in at.caption)
-    # 한 번에 되돌리기
-    next(b for b in at.button if b.key == "dlg-undo").click().run()
-    assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
-
-
-def test_bulk_add_respects_limit(fake_yahoo):
-    at = click(_app(), "⭐ 내 종목 관리")
-    codes = ", ".join(f"{i:06d}" for i in range(100001, 100030))  # 29개
-    at.text_area(key="dlg_direct").set_value(codes).run()
-    next(b for b in at.button if b.key == "dlg-direct-add").click().run()
-    assert len(at.session_state["watch"]) == 20
-    assert any("넣지 못했습니다" in x.value for x in at.warning)

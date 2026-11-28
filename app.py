@@ -2,33 +2,36 @@
 
 로컬 실행:   streamlit run app.py
 배포:        Streamlit Community Cloud 에서 이 저장소와 app.py 를 지정 (README 참고)
-영구 저장:   Secrets 에 GITHUB_TOKEN(gist 권한) 을 넣으면 내 종목을 GitHub Gist 에 저장
+내 종목:     저장소의 watchlist.txt (한 줄에 한 종목). 앱에서 바꾸면 GitHub 에 커밋된다
+             (Secrets 의 GITHUB_TOKEN 에 public_repo 권한 필요).
 """
 
 from __future__ import annotations
 
 import hmac
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import streamlit as st
 
 from stockscan import report
+from stockscan import watchlist_file as wf
 from stockscan.chart import build_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
 from stockscan.signals import GROUPS, Analysis, _price, analyze
 from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many,
-                                search_local, search_yahoo)
-from stockscan.watchlist_store import GistStore, StoreError, clean_items
-from stockscan.web_storage import browser_store, loaded_value
+                                resolve_one, search_local, search_yahoo)
 
 st.set_page_config(page_title="저점·상승전환 스캐너", page_icon="📈", layout="wide")
 
 PERIODS = {"2y": "2년", "3y": "3년", "5y": "5년", "10y": "10년"}
 DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
-MAX_ITEMS = 20
+MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
+PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -44,85 +47,7 @@ MARK = report.MARK
 ss = st.session_state
 
 
-# ───────────────────────── 영구 저장소 ─────────────────────────
-
-def _secret(name: str) -> str:
-    try:
-        value = st.secrets.get(name, "")
-    except Exception:  # secrets 파일이 없을 때
-        return ""
-    return str(value or "").strip()
-
-
-@st.cache_resource(show_spinner=False)
-def _gist_store(token: str, gist_id: str) -> GistStore:
-    return GistStore(token, gist_id=gist_id or None)
-
-
-def remote_store() -> GistStore | None:
-    token = _secret("GITHUB_TOKEN")
-    return _gist_store(token, _secret("WATCHLIST_GIST_ID")) if token else None
-
-
-def can_edit() -> bool:
-    """영구 저장(모두가 같은 목록을 보는 방식)일 때만 APP_PASSWORD 로 수정을 막는다."""
-    return ss.mode != "remote" or not _secret("APP_PASSWORD") or ss.get("unlocked", False)
-
-
-def _apply_items(items) -> None:
-    tickers = []
-    for it in clean_items(items, MAX_ITEMS):
-        tickers.append(it["t"])
-        if it["n"]:
-            ss.names[it["t"]] = it["n"]
-        elif it["t"] in BUILTIN_BY_TICKER:
-            ss.names[it["t"]] = BUILTIN_BY_TICKER[it["t"]].name
-    ss.watch = tickers
-    ss.watch_last = list(tickers)
-
-
-# ───────────────────────── 세션 시작 ─────────────────────────
-
-if "watch" not in ss:
-    ss.watch = [t for t, _ in DEFAULT_ITEMS]  # 내 종목 (티커 목록, 순서 = 분석 순서)
-    ss.names = dict(DEFAULT_ITEMS)  # 티커 → 표시 이름
-    ss.watch_last = list(ss.watch)
-    ss.opt = dict(DEFAULT_OPT)
-    ss.wl_nonce = 0
-    ss.wl_loaded = False
-    ss.store_ok = True
-    ss.mode = "browser"  # remote = GitHub Gist 영구 저장, browser = 이 브라우저에만
-    ss.remote_empty = False
-    _store = remote_store()
-    if _store is not None:
-        try:
-            with st.spinner("내 종목 불러오는 중..."):
-                _items = _store.load()
-            ss.mode = "remote"
-            if _items is None:  # 아직 저장한 적 없음 → 브라우저에 있던 목록이 있으면 옮겨 옴
-                ss.remote_empty = True
-            else:
-                _apply_items(_items)
-                ss.wl_loaded = True
-        except StoreError as e:
-            ss.remote_error = str(e)
-
-
-# ───────────────────────── 데이터 (캐시) ─────────────────────────
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_symbol(symbol: str, period: str) -> tuple[str, pd.DataFrame]:
-    return fetch(symbol, YahooSource(), period=period)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_close(ticker: str, period: str) -> pd.Series | None:
-    try:
-        df = YahooSource().history(ticker, period=period)
-    except DataError:
-        return None
-    return df["Close"] if len(df) else None
-
+# ───────────────────────── 검색 목록 (캐시) ─────────────────────────
 
 @st.cache_resource(ttl=6 * 3600, show_spinner=False)
 def _korean_listings() -> tuple[tuple[Listing, ...], tuple[str, ...]]:
@@ -160,6 +85,141 @@ def run_search(query: str) -> tuple[list[Listing], list[str]]:
     return found[:12], [n for n in notes if n]
 
 
+# ───────────────────────── watchlist.txt ─────────────────────────
+
+def _secret(name: str) -> str:
+    try:
+        value = st.secrets.get(name, "")
+    except Exception:  # secrets 파일이 없을 때
+        return ""
+    return str(value or "").strip()
+
+
+def repo_file() -> wf.RepoFile | None:
+    token = _secret("GITHUB_TOKEN")
+    if not token:
+        return None
+    branch = _secret("GITHUB_BRANCH") or wf.detect_branch() or wf.DEFAULT_BRANCH
+    return wf.RepoFile(token, repo=_secret("GITHUB_REPO") or wf.DEFAULT_REPO, branch=branch)
+
+
+def _as_item(hit: Listing | None) -> dict | None:
+    return {"t": hit.ticker, "n": hit.name} if hit else None
+
+
+def load_watchlist() -> None:
+    """세션을 시작할 때 watchlist.txt 를 읽는다 (GitHub 최신본 → 없으면 배포된 파일)."""
+    text = None
+    store = repo_file()
+    if store is not None:
+        try:
+            text, _ = store.read()
+        except wf.StoreError as e:
+            ss.load_error = str(e)
+    if text is None:
+        text = wf.read_local()
+    if text is None:
+        items, unknown = [{"t": t, "n": n} for t, n in DEFAULT_ITEMS], []
+    else:
+        items, unknown = wf.parse_text(
+            text, resolve=lambda s: _as_item(resolve_one(BUILTIN, s)), limit=MAX_ITEMS,
+            fallback=lambda s: _as_item(resolve_one(universe()[0], s)))
+    ss.watch = [i["t"] for i in items]
+    for i in items:
+        name = i["n"] or (BUILTIN_BY_TICKER[i["t"]].name if i["t"] in BUILTIN_BY_TICKER else "")
+        if name:
+            ss.names[i["t"]] = name
+    ss.saved = list(ss.watch)
+    ss.unknown_lines = unknown
+
+
+def _save() -> None:
+    """바뀐 것이 있으면 watchlist.txt 를 GitHub 에 커밋."""
+    if ss.watch == ss.saved:
+        return
+    store = repo_file()
+    if store is None:
+        ss.save_error = ("GITHUB_TOKEN 이 없어 앱에서 바꾼 내용은 저장되지 않습니다 "
+                         "(이 화면에서만 유지)")
+        return
+    text = wf.format_text([{"t": t, "n": ss.names.get(t, "")} for t in ss.watch])
+    try:
+        store.write(text)
+        ss.saved = list(ss.watch)
+        ss.pop("save_error", None)
+        ss.just_saved = True
+    except wf.StoreError as e:
+        ss.save_error = str(e)
+
+
+def can_edit() -> bool:
+    """APP_PASSWORD 가 있으면 내 종목을 바꿀 때 비밀번호를 묻는다."""
+    return not _secret("APP_PASSWORD") or ss.get("unlocked", False)
+
+
+def storage_status() -> tuple[str, str]:
+    """(아이콘, 문구)"""
+    if ss.get("save_error"):
+        return "⚠️", f"저장 실패: {ss.save_error}"
+    if ss.get("load_error"):
+        return "⚠️", f"GitHub 에서 읽지 못해 배포된 파일을 사용 중: {ss.load_error}"
+    if repo_file() is None:
+        return "📄", ("watchlist.txt 읽기 전용 · 앱에서 바꾼 내용은 저장되지 않습니다 "
+                     "(README 의 토큰 설정 참고)")
+    return "📄", "watchlist.txt · 바꾸면 GitHub 에 자동 저장"
+
+
+# ───────────────────────── 세션 시작 ─────────────────────────
+
+if "watch" not in ss:
+    ss.names = {}  # 티커 → 표시 이름
+    ss.opt = dict(DEFAULT_OPT)
+    with st.spinner("내 종목 불러오는 중..."):
+        load_watchlist()
+
+
+# ───────────────────────── 시세 (병렬 + 캐시) ─────────────────────────
+
+@st.cache_resource(show_spinner=False)
+def _price_cache() -> tuple[dict, threading.Lock]:
+    return {}, threading.Lock()
+
+
+def load_many(symbols: list[str], period: str) -> list[tuple[str, str | None, pd.DataFrame | None, str | None]]:
+    """여러 종목 시세를 동시에(최대 4개씩) 가져온다. [(입력, 실제 티커, 일봉, 오류)]"""
+    cache, lock = _price_cache()
+    now = time.time()
+
+    def fresh(key) -> bool:
+        v = cache.get(key)
+        return bool(v) and now - v[0] < (PRICE_TTL if v[3] is None else ERROR_TTL)
+
+    todo = [s for s in dict.fromkeys(symbols) if not fresh((s, period))]
+
+    def work(sym: str):
+        try:
+            ticker, df = fetch(sym, YahooSource(), period=period)
+            return sym, (time.time(), ticker, df, None)
+        except DataError as e:
+            return sym, (time.time(), None, None, str(e))
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+            for sym, value in pool.map(work, todo):
+                with lock:
+                    cache[(sym, period)] = value
+    return [(s, *cache[(s, period)][1:]) for s in symbols]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_close(ticker: str, period: str) -> pd.Series | None:
+    try:
+        df = YahooSource().history(ticker, period=period)
+    except DataError:
+        return None
+    return df["Close"] if len(df) else None
+
+
 def theme_type() -> str:
     try:
         t = st.context.theme.type
@@ -182,19 +242,6 @@ def short(text: str, n: int = 12) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def _persist() -> None:
-    items = [{"t": t, "n": ss.names.get(t, "")} for t in ss.watch]
-    ss.watch_last = list(ss.watch)
-    ss.wl_save, ss.wl_nonce = items, ss.wl_nonce + 1  # 브라우저에도 사본 저장
-    if ss.mode == "remote":
-        try:
-            remote_store().save(items)
-            ss.pop("save_error", None)
-            ss.remote_empty = False
-        except StoreError as e:
-            ss.save_error = str(e)
-
-
 def _add(ticker: str, name: str) -> None:
     if ticker in ss.watch:
         return
@@ -205,7 +252,6 @@ def _add(ticker: str, name: str) -> None:
         ss.names[ticker] = name
     ss.watch = ss.watch + [ticker]
     ss.pop("undo", None)
-    _persist()
 
 
 def _add_direct() -> None:
@@ -231,14 +277,12 @@ def _add_direct() -> None:
     if added:
         ss.watch = w
         ss.undo = (before, f"방금 추가한 {len(added)}개")
-        _persist()
     ss.add_result = {"added": added, "dup": dup, "over": over, "missing": missing}
 
 
 def _remove(ticker: str) -> None:
     ss.undo = (list(ss.watch), f"방금 지운 '{name_of(ticker)}'")
     ss.watch = [t for t in ss.watch if t != ticker]
-    _persist()
 
 
 def _move(ticker: str, step: int) -> None:
@@ -248,55 +292,20 @@ def _move(ticker: str, step: int) -> None:
     if 0 <= j < len(w):
         w[i], w[j] = w[j], w[i]
         ss.watch = w
-        _persist()
 
 
 def _undo() -> None:
     if "undo" in ss:
         ss.watch = ss.pop("undo")[0]
-        _persist()
-
-
-def _on_store_loaded() -> None:
-    """브라우저에 저장된 목록을 처음 한 번 읽었을 때."""
-    v = loaded_value() or {}
-    ss.store_ok = bool(v.get("ok", True))
-    items = v.get("items")
-    if ss.mode == "remote":
-        # 영구 저장소가 비어 있으면, 전에 이 브라우저에 저장한 목록을 옮겨 온다
-        if ss.get("remote_empty") and items:
-            _apply_items(items)
-            _persist()
-            ss.migrated = True
-        ss.wl_loaded = True
-        return
-    if ss.wl_loaded:
-        return
-    ss.wl_loaded = True
-    if items is not None:
-        _apply_items(items)
 
 
 def _commit() -> None:
     ss.committed = {"tickers": list(ss.watch), **ss.opt}
 
 
-def storage_status() -> tuple[str, str]:
-    """(아이콘, 문구)"""
-    if ss.mode == "remote":
-        if ss.get("save_error"):
-            return "⚠️", f"영구 저장 실패: {ss.save_error}"
-        return "☁️", "영구 저장 중 (GitHub Gist) · 어느 기기에서 열어도 같은 목록"
-    if ss.get("remote_error"):
-        return "⚠️", f"영구 저장소 연결 실패: {ss.remote_error} · 지금은 이 브라우저에만 저장됩니다"
-    if not ss.store_ok:
-        return "⚠️", "이 브라우저에서는 저장할 수 없어 새로고침하면 처음 목록으로 돌아갑니다"
-    return "💾", "이 브라우저에만 저장됩니다 · 영구 저장은 README 의 설정 방법 참고"
-
-
 # ───────────────────────── 팝업 ─────────────────────────
 # 어떤 팝업이 열려 있는지 session_state 에 기억한다. 화면 전체가 다시 그려져도 팝업이 유지되고,
-# X·바깥 클릭·ESC 로 닫으면 _close_dialog 가 불린다.
+# 완료·X·바깥 클릭·ESC 로 닫으면 _close_dialog 가 바뀐 내용을 저장한다.
 
 def _open_dialog(name: str) -> None:
     ss.dialog = name
@@ -304,6 +313,7 @@ def _open_dialog(name: str) -> None:
 
 def _close_dialog() -> None:
     ss.dialog = None
+    _save()
 
 
 @st.dialog("⭐ 내 종목 관리", width="large", on_dismiss=_close_dialog)
@@ -356,7 +366,10 @@ def manage_dialog() -> None:
                        + " · 이름을 정확히 쓰거나 6자리 코드로 넣어 보세요.")
 
     st.divider()
-    st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}")
+    changed = ss.watch != ss.saved
+    st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}"
+                + (" · <span style='color:#d28e05'>● 저장 안 됨</span>" if changed else ""),
+                unsafe_allow_html=True)
     if "undo" in ss:
         st.button(f"↩︎ {ss.undo[1]} 되돌리기", key="dlg-undo", on_click=_undo)
     if not ss.watch:
@@ -372,8 +385,7 @@ def manage_dialog() -> None:
             st.button("↓", key=f"dn-{t}", on_click=_move, args=(t, 1), disabled=i == last,
                       help="아래로")
             st.button("삭제", key=f"del-{t}", on_click=_remove, args=(t,))
-    if ss.get("save_error"):
-        st.error(f"저장하지 못했습니다: {ss.save_error}")
+    st.caption("**완료**를 누르거나 창을 닫으면 watchlist.txt 에 저장됩니다.")
     if st.button("완료", key="dlg-done", type="primary", width="stretch"):
         _close_dialog()
         st.rerun()  # 팝업을 닫고 화면 전체를 새로 그림
@@ -463,18 +475,35 @@ def render_detail(a: Analysis) -> None:
         st.dataframe(t.round(2), width="stretch")
 
 
+def _pick_from_table() -> None:
+    """요약 표에서 행을 누르면 그 종목을 상세 보기로."""
+    try:
+        rows = ss.summary_table.selection.rows
+    except Exception:
+        rows = []
+    tickers = ss.get("result_tickers", [])
+    if rows and rows[0] < len(tickers):
+        ss.detail_sel = tickers[rows[0]]
+
+
 def render_results(results: list[Analysis]) -> None:
-    if len(results) > 1:
-        st.markdown("#### 요약")
-        summary = pd.DataFrame([report.summary_row(a) for a in results])
-        st.dataframe(summary, hide_index=True, width="stretch",
-                     column_config={"종가": st.column_config.NumberColumn(format="accounting")})
-        tabs = st.tabs([short(a.name or a.ticker) for a in results])
-        for tab, a in zip(tabs, results):
-            with tab:
-                render_detail(a)
-    else:
+    if len(results) == 1:
         render_detail(results[0])
+        return
+    st.markdown(f"#### 요약 · {len(results)}종목")
+    st.caption("행을 누르면 아래에 그 종목의 상세 분석이 나옵니다. 열 이름을 누르면 정렬됩니다.")
+    ss.result_tickers = [a.ticker for a in results]
+    summary = pd.DataFrame([report.summary_row(a) for a in results])
+    st.dataframe(summary, hide_index=True, width="stretch", key="summary_table",
+                 on_select=_pick_from_table, selection_mode="single-row",
+                 column_order=("이름", "판단", "저점", "1단계", "2단계", "3단계", "종가",
+                               "와인스타인", "기준일", "종목"),
+                 column_config={"종가": st.column_config.NumberColumn(format="accounting")})
+    by = {a.ticker: a for a in results}
+    if ss.get("detail_sel") not in by:
+        ss.detail_sel = results[0].ticker
+    st.selectbox("상세 보기", list(by), key="detail_sel", format_func=lambda t: by[t].title)
+    render_detail(by[ss.detail_sel])
 
 
 # ───────────────────────── 사이드바 ─────────────────────────
@@ -487,9 +516,10 @@ with st.sidebar:
     if source == "Yahoo Finance":
         st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}")
         if ss.watch:
-            st.markdown("<span style='font-size:.9em'>"
-                        + " · ".join(name_of(t) for t in ss.watch) + "</span>",
-                        unsafe_allow_html=True)
+            names = [name_of(t) for t in ss.watch]
+            more = f" 외 {len(names) - 12}개" if len(names) > 12 else ""
+            st.markdown("<span style='font-size:.9em'>" + " · ".join(names[:12]) + more
+                        + "</span>", unsafe_allow_html=True)
         else:
             st.caption("비어 있습니다. 아래 버튼으로 종목을 추가하세요.")
         st.button("⭐ 내 종목 관리", width="stretch", on_click=_open_dialog, args=("manage",))
@@ -508,23 +538,24 @@ with st.sidebar:
                   disabled=not ss.watch)
         icon, text = storage_status()
         st.caption(f"{icon} {text}")
-        if ss.pop("migrated", False):
-            st.success("이 브라우저에 있던 목록을 영구 저장소로 옮겼습니다.")
+        if ss.pop("just_saved", False):
+            st.toast("watchlist.txt 에 저장했습니다", icon="✅")
+        if ss.get("unknown_lines"):
+            st.warning("watchlist.txt 에서 알아보지 못한 줄: " + ", ".join(ss.unknown_lines))
     else:
         if st.button("CSV 분석하기", type="primary", width="stretch", disabled=upload is None):
             ss.csv_ran = True
 
     st.caption("시세는 1시간 동안 캐시됩니다. Yahoo 데이터는 15~20분 지연되거나 "
                "요청 제한으로 실패할 수 있습니다. 실패하면 CSV 업로드를 사용하세요.")
-    browser_store(save=ss.pop("wl_save", None), nonce=ss.wl_nonce, on_loaded=_on_store_loaded)
 
 if ss.get("dialog") == "manage" and source == "Yahoo Finance":
     manage_dialog()
 elif ss.get("dialog") == "options":
     options_dialog()
 
-# 저장된 목록을 불러오면 한 번 자동으로 분석
-if source == "Yahoo Finance" and "committed" not in ss and ss.wl_loaded and ss.watch:
+# 앱을 열면 내 종목을 한 번 자동으로 분석
+if source == "Yahoo Finance" and "committed" not in ss and ss.watch:
     _commit()
 
 # ───────────────────────── 본문 ─────────────────────────
@@ -569,16 +600,15 @@ else:
         st.stop()
     if committed["tickers"] != ss.watch:
         st.caption("내 종목이 바뀌었습니다. **분석하기**를 누르면 새 목록으로 다시 분석합니다.")
-    jobs: list[tuple[str, str, pd.DataFrame]] = []
-    with st.spinner("시세를 가져오는 중..."):
-        for sym in committed["tickers"]:
-            try:
-                ticker, df = load_symbol(sym, committed["period"])
-            except DataError as e:
-                st.error(str(e))
-                continue
-            jobs.append((ticker, ss.names.get(sym, ""), df))
+    with st.spinner(f"시세를 가져오는 중... ({len(committed['tickers'])}종목)"):
+        fetched = load_many(committed["tickers"], committed["period"])
+        failed = [f"{name_of(s)}: {err}" for s, _, _, err in fetched if err]
+        jobs = [(t, ss.names.get(s, ""), df) for s, t, df, err in fetched if not err]
         results = analyze_jobs(jobs, committed["period"], committed["bench"], committed["market"])
+    if failed:
+        with st.expander(f"⚠️ 시세를 가져오지 못한 종목 {len(failed)}개", expanded=len(failed) <= 3):
+            for f in failed:
+                st.caption(f)
 
 if results:
     render_results(results)

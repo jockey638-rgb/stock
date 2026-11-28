@@ -17,11 +17,12 @@
   - **이름·코드로 추가**: 이름·종목코드·티커를 쉼표나 줄바꿈으로 여러 개 붙여 넣으면 한 번에 추가됩니다.
     (예: `삼성전기, LG이노텍, 리노공업, 005930, AAPL`) 찾지 못한 이름은 따로 알려 줍니다.
   - 목록에서 ↑↓ 로 순서를 바꾸고 **삭제**로 지웁니다. 방금 지우거나 한꺼번에 추가한 것은 **되돌리기**로 취소할 수 있습니다.
-  - 최대 20개. 바꿀 때마다 바로 저장됩니다.
+  - 최대 50개. **완료**를 누르거나 팝업을 닫으면 `watchlist.txt` 에 저장됩니다.
 - **⚙️ 분석 옵션** (팝업): 기간, 비교 지수, 시장 지표(비교 지수·VIX) 사용 여부. **적용**을 누르면
   바로 다시 분석합니다.
-- **분석하기**: 내 종목 전체를 분석해 요약 표와 종목별 탭으로 보여 줍니다. 앱을 열면 저장된 목록을
-  자동으로 한 번 분석합니다.
+- **분석하기**: 내 종목 전체를 분석합니다. 앱을 열면 자동으로 한 번 분석합니다.
+  - **요약 표**에 전 종목의 판단과 단계별 점수가 나옵니다. 열 이름을 누르면 정렬됩니다.
+  - 표에서 **행을 누르거나** 아래 **상세 보기**에서 고르면 그 종목의 차트와 체크리스트가 나옵니다.
 
 ### 검색 데이터 출처
 
@@ -35,14 +36,28 @@
 배포 서버(해외)에서 KIND·네이버 접속이 막히면 기본 목록과 Yahoo 검색만 동작하고, 검색 결과 아래에
 ⚠️ 안내가 표시됩니다.
 
-### 저장 방식
+### 내 종목 파일 (watchlist.txt)
 
-| 방식 | 조건 | 유지 범위 |
-|---|---|---|
-| ☁️ **영구 저장 (GitHub Gist)** | Secrets 에 `GITHUB_TOKEN` 설정 (아래 방법) | 어느 기기·브라우저에서 열어도 같은 목록. 앱을 재시작·재배포해도 유지 |
-| 💾 브라우저 저장 | 설정하지 않았을 때 (기본) | 이 기기·이 브라우저에서만. 브라우저 데이터를 지우면 사라짐 |
+내 종목은 저장소 맨 위의 [`watchlist.txt`](watchlist.txt) 한 파일로 관리합니다. 한 줄에 한 종목이고,
+적힌 순서대로 분석합니다.
 
-사이드바 아래에 지금 어떤 방식으로 저장되는지 표시됩니다.
+```text
+# '#' 으로 시작하는 줄은 설명
+005930.KS 삼성전자
+058470.KQ 리노공업
+SPY       SPDR S&P 500 ETF
+009150                      ← 6자리 코드만 써도 됨 (코스피/코스닥 자동 판별)
+LG이노텍                    ← 이름만 써도 됨 (정확한 이름)
+```
+
+| 고치는 방법 | 반영 |
+|---|---|
+| 앱의 **⭐ 내 종목 관리** | `GITHUB_TOKEN`(쓰기 권한)이 있으면 팝업을 닫을 때 GitHub 에 커밋됩니다. 없으면 그 화면에서만 유지 |
+| GitHub 웹에서 `watchlist.txt` 직접 수정 | 앱을 새로 열면 반영 |
+| Claude 에게 "이 종목 추가해 줘" | 파일을 고쳐 커밋하면 반영 |
+
+사이드바 아래에 지금 상태(📄 자동 저장 / 읽기 전용 / ⚠️ 오류)가 표시됩니다. 저장소가 공개라서
+이 파일도 누구나 볼 수 있습니다.
 
 > ⚠️ 기술적 지표로 자동 판단한 결과이며 **투자 조언이 아닙니다.** 밸류에이션·실적·매크로는
 > 다루지 않으니 별도로 확인하세요. 기준값은 흔히 쓰는 경험칙(Heuristic)이라 종목과 시장에 따라
@@ -73,52 +88,43 @@
 
 ---
 
-## 내 종목 영구 저장 설정 (GitHub Gist, 무료)
+## 앱에서 바꾼 내 종목을 저장하려면 (GitHub 토큰, 한 번만)
 
-Streamlit Community Cloud 는 앱이 재시작되면 서버의 파일이 지워집니다. 그래서 내 종목을 GitHub 의
-**비공개 Gist**(메모 파일)에 저장합니다. 한 번만 설정하면 됩니다.
+Streamlit Community Cloud 는 앱이 재시작되면 서버의 파일 변경이 사라집니다. 그래서 앱에서 내 종목을
+바꾸면 GitHub 의 `watchlist.txt` 에 직접 커밋합니다. 이때 저장소 쓰기 권한이 있는 토큰이 필요합니다.
 
 ### 1. GitHub 토큰 만들기
 
-1. <https://github.com/settings/tokens/new?scopes=gist&description=stockscan-watchlist> 에 접속합니다.
-   이 주소로 열면 이름과 `gist` 권한이 미리 채워집니다.
+1. <https://github.com/settings/tokens/new?scopes=public_repo&description=stockscan-watchlist> 에 접속합니다.
+   이 주소로 열면 이름과 `public_repo` 권한이 미리 채워집니다.
    (GitHub → Settings → Developer settings → Personal access tokens → **Tokens (classic)** → Generate new token)
-2. 다음처럼 입력합니다.
-   - **Note**: `stockscan-watchlist`
-   - **Expiration**: `No expiration` 권장 (기간을 정하면 만료된 뒤 저장이 멈추고, 새 토큰으로 바꿔야 합니다)
-   - **Select scopes**: **`gist` 하나만** 체크
-3. **Generate token** 을 누르고 `ghp_` 로 시작하는 값을 복사합니다. 이 화면을 벗어나면 다시 볼 수 없습니다.
+2. **Expiration** 은 `No expiration` 권장 (기간을 정하면 만료된 뒤 저장이 멈춥니다).
+3. **Select scopes** 에서 **`public_repo`** 가 체크되어 있는지 확인합니다.
+4. **Generate token** 을 누르고 `ghp_` 로 시작하는 값을 복사합니다. 이 화면을 벗어나면 다시 볼 수 없습니다.
 
-`gist` 권한만 있는 토큰이라 저장소나 코드에는 접근할 수 없습니다.
+`public_repo` 는 공개 저장소에 쓸 수 있는 권한입니다. 저장소를 비공개로 바꾸면 `repo` 권한이 필요합니다.
+더 좁게 하려면 Fine-grained token 으로 이 저장소만 골라 **Contents: Read and write** 를 주면 됩니다.
 
 ### 2. Streamlit 앱에 넣기
 
 1. <https://share.streamlit.io> → 앱 오른쪽 **⋮** → **Settings** → **Secrets** 를 엽니다.
-2. 아래 내용을 붙여 넣고 값을 바꿉니다.
+2. 아래처럼 넣고 **Save** 를 누릅니다. (예전 gist 토큰이 있으면 새 값으로 바꿔 주세요)
 
    ```toml
    GITHUB_TOKEN = "ghp_여기에_복사한_토큰"
    APP_PASSWORD = "원하는_비밀번호"
    ```
 
-3. **Save** 를 누르면 앱이 다시 시작됩니다.
-
-### 3. 확인
-
-- 사이드바 아래에 **☁️ 영구 저장 중 (GitHub Gist)** 가 보이면 설정된 것입니다.
-- 처음 저장할 때 `stockscan-watchlist.json` 이라는 비공개 Gist 가 자동으로 만들어집니다
-  (<https://gist.github.com> 에서 볼 수 있습니다).
-- 전에 브라우저에 저장해 둔 목록이 있으면 처음 접속할 때 영구 저장소로 자동으로 옮겨집니다.
-- 토큰이 틀렸거나 만료되면 사이드바에 ⚠️ 안내가 뜨고, 그동안은 브라우저에만 저장됩니다.
+3. 앱을 새로고침해서 사이드바 아래에 **📄 watchlist.txt · 바꾸면 GitHub 에 자동 저장** 이 보이면 됩니다.
 
 ### 알아둘 점
 
-- **`APP_PASSWORD`(선택)**: 앱 주소는 공개라서 주소를 아는 사람은 같은 목록을 보게 됩니다.
-  비밀번호를 정해 두면 **내 종목을 바꿀 때** 비밀번호를 물어봅니다 (보기·분석은 누구나 가능).
-  비밀번호는 브라우저를 새로 열 때마다 한 번 입력합니다.
-- 토큰은 **채팅, 코드, 저장소에 절대 넣지 말고** Streamlit Secrets 에만 넣으세요.
-- 비공개 Gist 는 검색에 나오지 않지만 주소를 알면 볼 수 있습니다. 종목 목록 외에는 저장하지 않습니다.
-- (선택) `WATCHLIST_GIST_ID` 에 Gist ID 를 넣으면 그 Gist 를 씁니다. 비워 두면 자동으로 찾거나 만듭니다.
+- 앱에서 저장할 때마다 이 저장소에 "내 종목 업데이트 (앱에서 수정)" 커밋이 하나씩 생깁니다.
+- **`APP_PASSWORD`(선택, 권장)**: 앱 주소를 아는 사람은 누구나 내 종목 관리를 열 수 있으므로,
+  비밀번호를 정해 두면 **목록을 바꿀 때** 비밀번호를 물어봅니다 (보기·분석은 누구나 가능).
+- 토큰은 **채팅, 코드, 저장소에 넣지 말고** Streamlit Secrets 에만 넣으세요.
+- (선택) 다른 저장소·브랜치를 쓰려면 Secrets 에 `GITHUB_REPO = "owner/repo"`,
+  `GITHUB_BRANCH = "브랜치"` 를 넣습니다. 비워 두면 배포된 브랜치를 자동으로 씁니다.
 
 ---
 
@@ -234,8 +240,8 @@ app.py                  Streamlit 웹 앱
 stockscan/
   data.py               데이터 소스 (Yahoo Finance, CSV) · 종목코드 변환
   universe.py           종목 검색 (KIND·네이버 ETF 목록, Yahoo 검색, 내장 기본 목록)
-  web_storage.py        내 종목을 브라우저 localStorage 에 저장하는 컴포넌트
-  watchlist_store.py    내 종목 영구 저장 (GitHub Gist)
+  watchlist_file.py     watchlist.txt 읽기·쓰기 (GitHub Contents API)
+watchlist.txt           내 종목 목록 (한 줄에 한 종목)
   indicators.py         지표 계산 (RSI, MACD, ADX, OBV, 볼린저, 스윙 포인트, 주봉 변환)
   signals.py            체크 항목 · 점수 · 종합 판단
   chart.py              Plotly 차트 (가격/거래량/RSI/MACD)
