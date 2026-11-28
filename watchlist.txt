@@ -17,3 +17,4 @@ SPY       SPDR S&P 500 ETF
 058470.KQ 리노공업
 095340.KQ ISC
 079550.KS LIG디펜스앤에어로스페이스
+SOXX      iShares Semiconductor ETF
