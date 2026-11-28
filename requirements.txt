@@ -1,4 +1,5 @@
-streamlit>=1.67
+# streamlit 1.66 이상은 Python 3.11+ 전용이라, Python 3.10 으로 배포된 앱도 설치되도록 1.65 부터 허용
+streamlit>=1.65
 yfinance>=0.2.54
 pandas>=2.2
 numpy>=1.26

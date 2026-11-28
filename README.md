@@ -100,7 +100,17 @@ LG이노텍                    ← 이름만 써도 됨 (정확한 이름)
 
 - 저장소에 새 커밋을 푸시하면 앱이 자동으로 다시 배포됩니다.
 - 화면 메뉴 이름은 Streamlit 쪽 변경에 따라 조금 다를 수 있습니다.
-- 공개 앱은 주소를 아는 누구나 쓸 수 있습니다. Python 버전은 Advanced settings 에서 3.11 이상을 권장합니다.
+- 공개 앱은 주소를 아는 누구나 쓸 수 있습니다. Python 3.10 ~ 3.14 에서 동작을 확인했고, Advanced settings 에서 **3.12** 를 권장합니다. Python 버전은 배포 후에는 바꿀 수 없고, 앱을 삭제하고 다시 배포해야 합니다.
+
+### 업데이트가 반영되지 않을 때
+
+1. 앱 오른쪽 아래 **Manage app** 을 눌러 로그를 봅니다.
+   - `No matching distribution found for streamlit>=…` → 앱의 Python 버전이 낮아 패키지를 설치하지 못한 경우입니다.
+   - `GZipResponder … TypeError` → Streamlit 과 Starlette 버전이 맞지 않는 경우입니다.
+2. **⋮ → Reboot app** 을 눌러 다시 설치합니다.
+3. 그래도 안 되면 **⋮ → Settings** 에서 Branch 가 `claude/practical-hawking-tdn970` 인지 확인합니다.
+4. 마지막 방법: Secrets 내용을 복사해 둔 뒤 앱을 **Delete** 하고, 같은 설정에 Advanced settings 의 Python **3.12** 로
+   다시 배포한 다음 Secrets 를 다시 넣습니다. (`watchlist.txt` 는 저장소에 있으므로 그대로 유지됩니다)
 
 ### 알아둘 점
 
