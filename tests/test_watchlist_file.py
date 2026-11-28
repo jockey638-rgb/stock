@@ -164,3 +164,22 @@ def test_repo_connection_error():
 
     with pytest.raises(wf.StoreError, match="연결 실패"):
         repo(Down()).read()
+
+
+def test_detect_commit(tmp_path):
+    assert wf.detect_commit(tmp_path) is None
+    g = tmp_path / ".git"
+    (g / "refs" / "heads" / "claude").mkdir(parents=True)
+    (g / "HEAD").write_text("ref: refs/heads/claude/b\n")
+    (g / "refs" / "heads" / "claude" / "b").write_text("abcdef1234567890\n")
+    assert wf.detect_commit(tmp_path) == "abcdef1"
+    (g / "refs" / "heads" / "claude" / "b").unlink()
+    (g / "packed-refs").write_text("# pack-refs\n1234567aaaa refs/heads/claude/b\n")
+    assert wf.detect_commit(tmp_path) == "1234567"
+    (g / "HEAD").write_text("fedcba9876\n")  # detached
+    assert wf.detect_commit(tmp_path) == "fedcba9"
+
+
+def test_detect_commit_in_this_repo():
+    sha = wf.detect_commit()
+    assert sha is None or len(sha) == 7

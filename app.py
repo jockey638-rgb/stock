@@ -38,6 +38,7 @@ MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
+APP_VERSION = "2026-11-28 · 최근 10일 저점 신호"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -706,6 +707,8 @@ with st.sidebar:
 
     st.caption("시세는 1시간 동안 캐시됩니다. Yahoo 데이터는 15~20분 지연되거나 "
                "요청 제한으로 실패할 수 있습니다. 실패하면 CSV 업로드를 사용하세요.")
+    _commit_sha = wf.detect_commit()
+    st.caption(f"앱 버전 {APP_VERSION}" + (f" · 커밋 {_commit_sha}" if _commit_sha else ""))
 
 if ss.get("dialog") == "manage" and source == "Yahoo Finance":
     manage_dialog()

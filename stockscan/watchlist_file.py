@@ -56,6 +56,29 @@ def detect_branch(repo_dir: Path = ROOT) -> str | None:
     return head[len(prefix):] if head.startswith(prefix) else None
 
 
+def detect_commit(repo_dir: Path = ROOT) -> str | None:
+    """배포된 체크아웃의 커밋 앞 7자리 (.git/HEAD → refs 또는 packed-refs). 알 수 없으면 None."""
+    git = repo_dir / ".git"
+    try:
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not head.startswith("ref: "):
+        return head[:7] or None
+    ref = head[5:]
+    try:
+        return (git / ref).read_text(encoding="utf-8").strip()[:7]
+    except OSError:
+        pass
+    try:
+        for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines():
+            if line.endswith(" " + ref):
+                return line.split()[0][:7]
+    except OSError:
+        pass
+    return None
+
+
 def parse_text(text: str, resolve=None, limit: int = 50,
                fallback=None) -> tuple[list[dict], list[str]]:
     """텍스트 → ([{"t": 티커, "n": 이름}], 해석하지 못한 줄).
