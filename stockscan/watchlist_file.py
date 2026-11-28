@@ -8,7 +8,8 @@
     리노공업                  ← 이름만 써도 됨 (검색 목록에서 찾음)
 
 읽기: GitHub 토큰이 있으면 GitHub 에서 최신 파일을, 없으면 앱과 함께 배포된 파일을 읽는다.
-쓰기: 앱에서 바꾸면 GitHub Contents API 로 같은 브랜치에 커밋한다 (토큰에 저장소 쓰기 권한 필요).
+쓰기: 앱에서 바꿀 때마다 GitHub Contents API 로 같은 브랜치에 바로 커밋한다
+      (토큰에 저장소 쓰기 권한 필요). 브라우저에는 아무것도 저장하지 않는다.
 """
 
 from __future__ import annotations
@@ -149,11 +150,11 @@ class RepoFile:
         self._session = session
         self._timeout = timeout
 
-    def _req(self, method: str, **kw):
+    def _req(self, method: str, url: str | None = None, **kw):
         import requests
 
         http = self._session or requests
-        url = f"{API}/repos/{self.repo}/contents/{self.path}"
+        url = url or f"{API}/repos/{self.repo}/contents/{self.path}"
         headers = {"Authorization": f"Bearer {self._token}",
                    "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28"}
@@ -161,6 +162,27 @@ class RepoFile:
             return http.request(method, url, headers=headers, timeout=self._timeout, **kw)
         except Exception as e:
             raise StoreError(f"GitHub 연결 실패 ({type(e).__name__})") from e
+
+    def check(self) -> str | None:
+        """저장할 수 있는지 미리 점검. 문제가 없으면 None, 있으면 이유.
+
+        브랜치가 있는지 보고, 같은 내용의 작은 blob 을 만들어 쓰기 권한을 확인한다.
+        blob 은 내용이 같으면 같은 객체라 몇 번을 해도 저장소에 쌓이지 않고, 커밋도 생기지 않는다.
+        """
+        r = self._req("GET", url=f"{API}/repos/{self.repo}/branches/{self.branch}")
+        if r.status_code == 401:
+            return "GitHub 토큰이 올바르지 않거나 만료되었습니다"
+        if r.status_code == 404:
+            return f"저장소 {self.repo} 에 브랜치 '{self.branch}' 가 없습니다 (Secrets 의 GITHUB_BRANCH 확인)"
+        if r.status_code >= 400:
+            return f"저장소를 확인하지 못했습니다 (HTTP {r.status_code})"
+        r = self._req("POST", url=f"{API}/repos/{self.repo}/git/blobs",
+                      json={"content": "stockscan write check\n", "encoding": "utf-8"})
+        if r.status_code == 201:
+            return None
+        if r.status_code in (403, 404):
+            return "토큰에 저장소 쓰기 권한이 없습니다 (public_repo 또는 Contents: Read and write 필요)"
+        return f"쓰기 권한을 확인하지 못했습니다 (HTTP {r.status_code})"
 
     def read(self) -> tuple[str | None, str | None]:
         """(파일 내용, sha). 파일이 없으면 (None, None)."""

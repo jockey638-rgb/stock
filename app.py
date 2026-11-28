@@ -2,8 +2,8 @@
 
 로컬 실행:   streamlit run app.py
 배포:        Streamlit Community Cloud 에서 이 저장소와 app.py 를 지정 (README 참고)
-내 종목:     저장소의 watchlist.txt (한 줄에 한 종목). 앱에서 바꾸면 GitHub 에 커밋된다
-             (Secrets 의 GITHUB_TOKEN 에 public_repo 권한 필요).
+내 종목:     저장소의 watchlist.txt (한 줄에 한 종목). 앱에서 바꿀 때마다 바로 GitHub 에 커밋된다
+             (Secrets 의 GITHUB_TOKEN 에 public_repo 권한 필요). 브라우저에는 저장하지 않는다.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-28 · 최근 10일 저점 신호"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-28 · 내 종목 즉시 저장"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -123,6 +123,10 @@ def load_watchlist() -> None:
             text, _ = store.read()
         except wf.StoreError as e:
             ss.load_error = str(e)
+        try:  # 바꾸기 전에 저장이 되는지 미리 알려 준다 (커밋은 만들지 않음)
+            ss.store_problem = store.check()
+        except wf.StoreError as e:
+            ss.store_problem = str(e)
     if text is None:
         text = wf.read_local()
     if text is None:
@@ -140,9 +144,10 @@ def load_watchlist() -> None:
     ss.unknown_lines = unknown
 
 
-def _save() -> None:
-    """바뀐 것이 있으면 watchlist.txt 를 GitHub 에 커밋."""
+def _save(what: str = "내 종목 업데이트") -> None:
+    """바뀐 것이 있으면 watchlist.txt 를 GitHub 에 바로 커밋 (추가·삭제·순서 변경 때마다)."""
     if ss.watch == ss.saved:
+        ss.pop("save_error", None)
         return
     store = repo_file()
     if store is None:
@@ -151,9 +156,10 @@ def _save() -> None:
         return
     text = wf.format_text([{"t": t, "n": ss.names.get(t, "")} for t in ss.watch])
     try:
-        store.write(text)
+        store.write(text, message=f"{what} (앱에서 수정)")
         ss.saved = list(ss.watch)
         ss.pop("save_error", None)
+        ss.pop("store_problem", None)
         ss.just_saved = True
     except wf.StoreError as e:
         ss.save_error = str(e)
@@ -173,7 +179,13 @@ def storage_status() -> tuple[str, str]:
     if repo_file() is None:
         return "📄", ("watchlist.txt 읽기 전용 · 앱에서 바꾼 내용은 저장되지 않습니다 "
                      "(README 의 토큰 설정 참고)")
-    return "📄", "watchlist.txt · 바꾸면 GitHub 에 자동 저장"
+    if ss.get("store_problem"):
+        return "⚠️", f"앱에서 바꾼 내용이 저장되지 않습니다: {ss.store_problem}"
+    return "📄", "watchlist.txt · 바꾸면 바로 GitHub 에 자동 저장"
+
+
+def save_ok() -> bool:
+    return storage_status()[0] != "⚠️" and repo_file() is not None
 
 
 # ───────────────────────── 세션 시작 ─────────────────────────
@@ -259,6 +271,7 @@ def _add(ticker: str, name: str) -> None:
         ss.names[ticker] = name
     ss.watch = ss.watch + [ticker]
     ss.pop("undo", None)
+    _save(f"내 종목 추가: {name or ticker}")
 
 
 def _add_direct() -> None:
@@ -284,12 +297,14 @@ def _add_direct() -> None:
     if added:
         ss.watch = w
         ss.undo = (before, f"방금 추가한 {len(added)}개")
+        _save(f"내 종목 추가: {', '.join(added[:5])}" + (f" 외 {len(added) - 5}개" if len(added) > 5 else ""))
     ss.add_result = {"added": added, "dup": dup, "over": over, "missing": missing}
 
 
 def _remove(ticker: str) -> None:
     ss.undo = (list(ss.watch), f"방금 지운 '{name_of(ticker)}'")
     ss.watch = [t for t in ss.watch if t != ticker]
+    _save(f"내 종목 삭제: {name_of(ticker)}")
 
 
 def _move(ticker: str, step: int) -> None:
@@ -299,11 +314,13 @@ def _move(ticker: str, step: int) -> None:
     if 0 <= j < len(w):
         w[i], w[j] = w[j], w[i]
         ss.watch = w
+        _save("내 종목 순서 변경")
 
 
 def _undo() -> None:
     if "undo" in ss:
         ss.watch = ss.pop("undo")[0]
+        _save("내 종목 되돌리기")
 
 
 def _commit() -> None:
@@ -312,7 +329,7 @@ def _commit() -> None:
 
 # ───────────────────────── 팝업 ─────────────────────────
 # 어떤 팝업이 열려 있는지 session_state 에 기억한다. 화면 전체가 다시 그려져도 팝업이 유지되고,
-# 완료·X·바깥 클릭·ESC 로 닫으면 _close_dialog 가 바뀐 내용을 저장한다.
+# 내 종목은 바꿀 때마다 바로 저장하고, 닫을 때(_close_dialog) 저장 못 한 것이 있으면 한 번 더 시도한다.
 
 def _open_dialog(name: str) -> None:
     ss.dialog = name
@@ -336,7 +353,12 @@ def manage_dialog() -> None:
         return
 
     icon, text = storage_status()
-    st.caption(f"{icon} {text}")
+    if icon == "⚠️":
+        st.error(f"{text}\n\n새로고침하면 바꾼 내용이 사라집니다. README 의 'GitHub 토큰' 설정을 확인하세요.")
+        if ss.watch != ss.saved and repo_file() is not None:
+            st.button("다시 저장", key="dlg-retry", on_click=_save)
+    else:
+        st.caption(f"{icon} {text}")
 
     st.markdown("**🔍 검색해서 추가**")
     query = st.text_input("종목 검색", key="dlg_query", label_visibility="collapsed",
@@ -374,9 +396,9 @@ def manage_dialog() -> None:
 
     st.divider()
     changed = ss.watch != ss.saved
-    st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}"
-                + (" · <span style='color:#d28e05'>● 저장 안 됨</span>" if changed else ""),
-                unsafe_allow_html=True)
+    status = (" · <span style='color:#d28e05'>● 저장 안 됨</span>" if changed
+              else " · <span style='opacity:.6'>✓ 저장됨</span>" if save_ok() else "")
+    st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}{status}", unsafe_allow_html=True)
     if "undo" in ss:
         st.button(f"↩︎ {ss.undo[1]} 되돌리기", key="dlg-undo", on_click=_undo)
     if not ss.watch:
@@ -392,7 +414,8 @@ def manage_dialog() -> None:
             st.button("↓", key=f"dn-{t}", on_click=_move, args=(t, 1), disabled=i == last,
                       help="아래로")
             st.button("삭제", key=f"del-{t}", on_click=_remove, args=(t,))
-    st.caption("**완료**를 누르거나 창을 닫으면 watchlist.txt 에 저장됩니다.")
+    st.caption("바꿀 때마다 GitHub 의 watchlist.txt 에 바로 저장됩니다. "
+               "새로고침하거나 다른 기기에서 열어도 같은 목록이 나옵니다.")
     if st.button("완료", key="dlg-done", type="primary", width="stretch"):
         _close_dialog()
         st.rerun()  # 팝업을 닫고 화면 전체를 새로 그림

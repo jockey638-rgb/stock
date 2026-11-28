@@ -183,3 +183,32 @@ def test_detect_commit(tmp_path):
 def test_detect_commit_in_this_repo():
     sha = wf.detect_commit()
     assert sha is None or len(sha) == 7
+
+
+class FakeCheck:
+    """브랜치 확인(GET branches) + 쓰기 권한 확인(POST git/blobs)."""
+
+    def __init__(self, branch=200, blob=201):
+        self.branch, self.blob, self.calls = branch, blob, []
+
+    def request(self, method, url, headers=None, timeout=None, params=None, json=None):
+        self.calls.append((method, url.split("/repos/me/repo")[1]))
+        if method == "GET":
+            assert url.endswith("/repos/me/repo/branches/main")
+            return Resp(self.branch)
+        assert method == "POST" and url.endswith("/repos/me/repo/git/blobs")
+        assert json == {"content": "stockscan write check\n", "encoding": "utf-8"}
+        return Resp(self.blob)
+
+
+def test_repo_check_ok_makes_no_commit():
+    fake = FakeCheck()
+    assert repo(fake).check() is None
+    assert fake.calls == [("GET", "/branches/main"), ("POST", "/git/blobs")]  # contents PUT 없음
+
+
+@pytest.mark.parametrize("branch, blob, text", [
+    (401, 201, "토큰이 올바르지 않거나"), (404, 201, "브랜치 'main' 가 없습니다"),
+    (200, 403, "쓰기 권한이 없습니다"), (200, 404, "쓰기 권한이 없습니다"), (200, 500, "HTTP 500")])
+def test_repo_check_problems(branch, blob, text):
+    assert text in repo(FakeCheck(branch, blob)).check()

@@ -43,7 +43,8 @@ def fake_yahoo(monkeypatch, tmp_path):
 @pytest.fixture
 def fake_repo(monkeypatch):
     """GitHub 의 watchlist.txt 를 메모리로 흉내 낸다."""
-    state = {"text": DEFAULT_TXT, "writes": 0, "fail_read": None}
+    state = {"text": DEFAULT_TXT, "writes": 0, "fail_read": None, "problem": None, "fail_write": None,
+             "messages": []}
 
     def read(self):
         if state["fail_read"]:
@@ -51,11 +52,15 @@ def fake_repo(monkeypatch):
         return state["text"], "sha"
 
     def write(self, text, message=""):
+        if state["fail_write"]:
+            raise wf.StoreError(state["fail_write"])
         state["text"] = text
         state["writes"] += 1
+        state["messages"].append(message)
 
     monkeypatch.setattr(wf.RepoFile, "read", read)
     monkeypatch.setattr(wf.RepoFile, "write", write)
+    monkeypatch.setattr(wf.RepoFile, "check", lambda self: state["problem"])
     return state
 
 
@@ -194,24 +199,59 @@ def test_options_dialog_applies_and_reanalyzes(fake_yahoo):
     assert at.session_state["opt"]["period"] == "5y"
 
 
-def test_repo_mode_saves_txt_on_close(fake_yahoo, fake_repo):
+def test_repo_mode_saves_each_change_immediately(fake_yahoo, fake_repo):
     secrets = {"GITHUB_TOKEN": "tok"}
     at = _app(secrets)
-    assert any("GitHub 에 자동 저장" in c.value for c in at.caption)
+    assert any("바로 GitHub 에 자동 저장" in c.value for c in at.caption)
     at = click(at, "⭐ 내 종목 관리")
     at = click(at, key="del-SPY")
+    assert fake_repo["writes"] == 1 and "SPY" not in fake_repo["text"]  # 팝업을 닫지 않아도 저장
     at.text_area(key="dlg_direct").set_value("리노공업").run()
     at = click(at, key="dlg-direct-add")
-    assert fake_repo["writes"] == 0  # 팝업을 닫기 전에는 저장하지 않음
-    at = click(at, key="dlg-done")
-    assert fake_repo["writes"] == 1
-    assert "058470.KQ 리노공업" in fake_repo["text"] and "SPY" not in fake_repo["text"]
-    # 다른 기기(새 세션)에서도 같은 목록
+    assert fake_repo["writes"] == 2 and "058470.KQ 리노공업" in fake_repo["text"]
+    at = click(at, key="up-058470.KQ")
+    assert fake_repo["writes"] == 3
+    assert fake_repo["messages"] == ["내 종목 삭제: SPDR S&P 500 ETF (앱에서 수정)",
+                                     "내 종목 추가: 리노공업 (앱에서 수정)",
+                                     "내 종목 순서 변경 (앱에서 수정)"]
+    assert any("저장됨" in m.value for m in at.markdown)
+    # 팝업을 닫지 않고 새로고침(새 세션)해도, 다른 기기에서 열어도 같은 목록
     at2 = _app(secrets)
-    assert at2.session_state["watch"] == ["005930.KS", "069500.KS", "058470.KQ"]
-    # 바뀐 게 없으면 다시 저장하지 않음
+    assert at2.session_state["watch"] == ["005930.KS", "058470.KQ", "069500.KS"]
+    # 바뀐 게 없으면 닫을 때 다시 저장하지 않음
     at2 = click(click(at2, "⭐ 내 종목 관리"), key="dlg-done")
-    assert fake_repo["writes"] == 1
+    assert fake_repo["writes"] == 3
+
+
+def test_repo_search_add_and_undo_save_immediately(fake_yahoo, fake_repo):
+    at = click(_app({"GITHUB_TOKEN": "tok"}), "⭐ 내 종목 관리")
+    at.text_input(key="dlg_query").set_value("테스트").run()
+    at = click(at, key="dlg-add-000001.KS")
+    assert "000001.KS 테스트전자" in fake_repo["text"]
+    at = click(at, key="del-069500.KS")
+    at = click(at, key="dlg-undo")
+    assert fake_repo["writes"] == 3 and "069500.KS" in fake_repo["text"]
+
+
+def test_repo_without_write_permission_warns_before_editing(fake_yahoo, fake_repo):
+    fake_repo["problem"] = "토큰에 저장소 쓰기 권한이 없습니다 (public_repo 또는 Contents: Read and write 필요)"
+    at = _app({"GITHUB_TOKEN": "tok"})
+    assert any("저장되지 않습니다" in c.value and "쓰기 권한" in c.value for c in at.caption)
+    at = click(at, "⭐ 내 종목 관리")
+    assert any("새로고침하면 바꾼 내용이 사라집니다" in e.value for e in at.error)
+
+
+def test_repo_save_failure_shows_error_and_retry(fake_yahoo, fake_repo):
+    fake_repo["fail_write"] = "토큰에 저장소 쓰기 권한이 없습니다"
+    at = click(_app({"GITHUB_TOKEN": "tok"}), "⭐ 내 종목 관리")
+    at = click(at, key="del-SPY")
+    assert fake_repo["writes"] == 0
+    assert any("저장 실패" in e.value for e in at.error)
+    assert any("저장 안 됨" in m.value for m in at.markdown)
+    fake_repo["fail_write"] = None
+    at = click(at, key="dlg-retry")
+    assert fake_repo["writes"] == 1 and "SPY" not in fake_repo["text"]
+    assert not at.error
 
 
 def test_repo_read_failure_uses_deployed_file(fake_yahoo, fake_repo):
