@@ -131,3 +131,35 @@ def test_walk_forward_full_lookback_matches_current_analysis():
     assert len(tl) == 10
     assert tl["bottom"].iloc[-1] == a.scores["bottom"].score
     assert tl["bottom_n"].iloc[-1] == a.scores["bottom"].passed
+
+
+def test_v_shape_bottom_confirmation_and_range():
+    df, vix, bench, lp = v_shape()
+    ep = bt.evaluate(df, df.index[lp + 3], ticker="TEST", name="합성", bench=bench, vix=vix)
+    # 저점 신호 구간 안에 실제 저점이 있고, 시작일 기준 추가 하락 범위가 계산됨
+    assert ep.watch_start is not None and ep.watch_start <= ep.low_date
+    assert ep.range_high < ep.range_mid
+    # 저점 확인은 실제 저점 뒤 (2거래일 이상, VIX 가 식은 뒤)
+    assert ep.confirm_date is not None and ep.tdays(ep.confirm_date) >= 2
+    assert ep.early_confirms >= 0
+    assert ep.confirm_gain >= 0
+    tl = ep.timeline
+    assert tl.loc[ep.confirm_date, "verdict"] in ("bottom_confirmed", "stage1", "stage2", "stage3")
+    assert {"raw_verdict", "held", "confirmed", "range_mid"} <= set(tl.columns)
+    row = bt.summary_row(ep)
+    assert row["저점 확인"].startswith("+") and "저점보다" in row["저점 확인"]
+    assert "저점 확인(잠정)" in bt.to_text(ep) and "추가 하락 범위" in bt.to_markdown(ep)
+
+
+def test_walk_forward_warmup_is_not_in_output():
+    df, vix, bench, lp = v_shape()
+    start, end = df.index[lp - 5], df.index[lp + 5]
+    tl = bt.walk_forward(df, start, end, bench=bench, vix=vix, warmup=25)
+    assert tl.index[0] == start and tl.index[-1] == end
+
+
+def test_period_for_old_dates():
+    today = pd.Timestamp("2026-11-29")
+    assert bt.period_for(["2025-04-07", "2026-07-27"], today) == "5y"
+    assert bt.period_for(["2018-12-24", "2025-04-08"], today) == "10y"
+    assert bt.period_for(["2008-11-20"], today) == "max"

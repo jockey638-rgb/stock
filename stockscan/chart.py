@@ -76,6 +76,20 @@ def build_figure(a: Analysis, theme: str = "light", show_days: int = 260) -> go.
                       annotation_text=f"무효화 기준 {_price(v)}", annotation_position="bottom left",
                       annotation_font=dict(color=c["ink2"], size=11))
 
+    # 저점 구간: 확인됐으면 확인 기준 저점, 아니면 추가 하락 범위 (점선, 저점 점수 색)
+    w = getattr(a, "watch", None)
+    if w is not None:
+        if w.confirmed:
+            lines = [(w.low_close, f"저점 확인 기준 {_price(w.low_close)} (이탈 시 무효)", "dot")]
+        else:
+            lines = [(w.range_mid, f"추가 하락 중앙 {_price(w.range_mid)}", "dot"),
+                     (w.range_high, f"추가 하락 80% {_price(w.range_high)}", "dot")]
+        for y, text, dash in lines:
+            if y == y:  # NaN 제외
+                fig.add_hline(y=y, line=dict(color=c["ma60"], width=1, dash=dash), row=1, col=1,
+                              annotation_text=text, annotation_position="bottom right",
+                              annotation_font=dict(color=c["ink2"], size=11))
+
     # ── 2. 거래량 ──
     fig.add_trace(go.Bar(
         x=f.index, y=f["Volume"], name="거래량", showlegend=False,
@@ -139,7 +153,7 @@ def build_figure(a: Analysis, theme: str = "light", show_days: int = 260) -> go.
     return fig
 
 
-STAGE_TICKS = ["하락·혼조", "저점 후보", "1단계", "2단계", "3단계"]
+STAGE_TICKS = ["하락·혼조", "저점 후보·확인", "1단계", "2단계", "3단계"]
 
 
 def build_backtest_figure(ep, theme: str = "light") -> go.Figure:
@@ -167,6 +181,7 @@ def build_backtest_figure(ep, theme: str = "light") -> go.Figure:
     else:
         mark(ep.bottom_first, "저점 신호", c["ma20"], "circle", "top center")
         mark(ep.most_date, "저점 신호 최다", c["ma20"], "star", "bottom center")
+    mark(getattr(ep, "confirm_date", None), "저점 확인", c["ma200"], "square", "bottom center")
     for k, sym in ((1, "diamond"), (2, "diamond"), (3, "star")):
         mark(ep.stage_dates.get(k), f"{k}단계", c["up"], sym, "top center")
     if ep.low_date is not None:

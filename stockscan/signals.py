@@ -62,6 +62,10 @@ class Analysis:
     frame: pd.DataFrame = field(repr=False)  # 지표가 붙은 일봉 (차트용)
     swings: dict[str, list[tuple[pd.Timestamp, float]]] = field(default_factory=dict, repr=False)
     name: str = ""  # 표시용 종목명 (선택)
+    # timing.analyze_full() 이 채움: 2일 확인 전 오늘 지표만의 판단, 저점 구간 추적 상태
+    raw_verdict_code: str = ""
+    raw_verdict: str = ""
+    watch: object | None = field(default=None, repr=False)
 
     def group_checks(self, group: str) -> list[Check]:
         return [c for c in self.checks if c.group == group]
@@ -143,6 +147,10 @@ def build_frame(df: pd.DataFrame) -> pd.DataFrame:
     f["vol_ratio"] = v / f["vol_avg50"]
     f["high252"] = h.rolling(252, min_periods=20).max()
     f["low252"] = l.rolling(252, min_periods=20).min()
+    prev = c.shift(1)
+    tr = pd.concat([h - l, (h - prev).abs(), (l - prev).abs()], axis=1).max(axis=1)
+    # 평균 진폭(ATR)을 그날 가격 대비 % 로: 급락 뒤에도 예전 높은 가격대의 진폭이 남지 않게
+    f["atr_pct"] = (tr / prev).rolling(14).mean()
     return f
 
 
@@ -458,6 +466,47 @@ def _stage3_checks(f: pd.DataFrame, weekly: pd.DataFrame, bench: pd.Series | Non
     return out
 
 
+# ───────────────────────── 과거 날짜의 저점 점수 ─────────────────────────
+
+def weekly_upto(df: pd.DataFrame, wk_full: pd.DataFrame, p: int) -> pd.DataFrame:
+    """ind.to_weekly(df.iloc[:p+1]) 와 같은 결과를 빠르게 (완성된 주는 재사용, 진행 중인 주만 다시 집계)."""
+    d = df.index[p]
+    label = d.to_period("W-FRI").end_time.normalize()
+    prior = wk_full[wk_full.index < label]
+    part = df.iloc[: p + 1]
+    part = part[part.index > label - pd.Timedelta(days=7)]
+    if part.empty or part["Close"].dropna().empty:
+        return prior
+    row = pd.DataFrame({"Open": [part["Open"].iloc[0]], "High": [part["High"].max()],
+                        "Low": [part["Low"].min()], "Close": [part["Close"].dropna().iloc[-1]],
+                        "Volume": [part["Volume"].sum()]}, index=pd.DatetimeIndex([label]))
+    return pd.concat([prior, row])
+
+
+def bottom_history(f: pd.DataFrame, df: pd.DataFrame, ticker: str = "",
+                   vix: pd.Series | None = None, days: int = 45) -> pd.DataFrame:
+    """최근 days 거래일 각 날짜에 그날까지의 데이터로 계산한 저점 신호 점수.
+
+    지표 표(f)는 한 번만 계산하고 날짜마다 앞부분만 잘라 판단하므로 analyze() 를 날마다
+    다시 돌린 것과 같은 값이 나온다 (스윙 저점·주봉 RSI 도 그날까지로 다시 계산).
+    열: close, bottom(0~1), bottom_n, bottom_total, atr_pct
+    """
+    wk_full = ind.to_weekly(df)
+    v_all = align_vix(vix, ticker)
+    rows = []
+    for p in range(max(MIN_BARS - 1, len(f) - days), len(f)):
+        d = f.index[p]
+        v = v_all[v_all.index <= d] if v_all is not None else None
+        checks = _bottom_checks(f.iloc[: p + 1], weekly_upto(df, wk_full, p), v)
+        s = _score(checks)
+        rows.append({"date": d, "close": float(f["Close"].iloc[p]),
+                     "bottom": 0.0 if math.isnan(s.score) else float(s.score),
+                     "bottom_n": s.passed, "bottom_total": s.total,
+                     "atr_pct": float(f["atr_pct"].iloc[p])})
+    return pd.DataFrame(rows).set_index("date") if rows else pd.DataFrame(
+        columns=["close", "bottom", "bottom_n", "bottom_total", "atr_pct"])
+
+
 # ───────────────────────── 종합 ─────────────────────────
 
 def _verdict(scores: dict[str, GroupScore], f: pd.DataFrame) -> tuple[str, str, list[str]]:
@@ -498,17 +547,50 @@ def _verdict(scores: dict[str, GroupScore], f: pd.DataFrame) -> tuple[str, str, 
     return code, text, notes
 
 
+def is_korean(ticker: str) -> bool:
+    return (ticker or "").upper().endswith((".KS", ".KQ"))
+
+
+def align_vix(vix: pd.Series | None, ticker: str = "",
+              last_date: pd.Timestamp | None = None) -> pd.Series | None:
+    """종목 날짜 기준으로 그날 알 수 있던 VIX 만 남긴다.
+
+    미국 VIX 종가는 한국 장이 끝난 뒤에 나오므로, 한국 종목은 하루 늦춰
+    (그날 한국 장에서는 전날 미국 종가까지만 알 수 있음) 미래 데이터가 섞이지 않게 한다.
+    """
+    if vix is None:
+        return None
+    v = vix.dropna()
+    if is_korean(ticker):
+        v = v.copy()
+        v.index = v.index + pd.Timedelta(days=1)
+    if last_date is not None:
+        v = v[v.index <= pd.Timestamp(last_date)]
+    return v
+
+
 def analyze(df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = None,
             vix: pd.Series | None = None, bench_name: str = "", name: str = "") -> Analysis:
-    """일봉 OHLCV 를 분석한다.
+    """일봉 OHLCV 를 분석한다 (오늘 지표만으로 판단, 2일 확인·저점 추적은 timing.analyze_full).
 
     bench: 비교 지수 종가 Series (상대강도·시장 환경용, 없으면 해당 항목 판단 불가)
-    vix:   VIX 종가 Series (없으면 해당 항목 판단 불가)
+    vix:   VIX 종가 Series (없으면 해당 항목 판단 불가). 한국 종목은 하루 늦춰 쓴다 (align_vix)
     """
     if len(df) < MIN_BARS:
         raise ValueError(f"데이터가 너무 짧습니다 ({len(df)}일). 최소 {MIN_BARS}일 필요, 1년 이상 권장.")
-    f = build_frame(df)
-    weekly = ind.to_weekly(df)
+    return analyze_frame(build_frame(df), df, ticker=ticker, bench=bench, vix=vix,
+                         bench_name=bench_name, name=name)
+
+
+def analyze_frame(f: pd.DataFrame, df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = None,
+                  vix: pd.Series | None = None, bench_name: str = "", name: str = "",
+                  weekly: pd.DataFrame | None = None) -> Analysis:
+    """미리 계산한 지표 표(build_frame)로 분석. 지표는 모두 그날까지의 값만 쓰므로
+    f.iloc[:p+1], df.iloc[:p+1] 로 자르면 p 일의 analyze() 와 같은 결과가 나온다."""
+    if len(f) < MIN_BARS:
+        raise ValueError(f"데이터가 너무 짧습니다 ({len(f)}일). 최소 {MIN_BARS}일 필요, 1년 이상 권장.")
+    vix = align_vix(vix, ticker, f.index[-1])
+    weekly = ind.to_weekly(df) if weekly is None else weekly
     wstage = weinstein_stage(weekly)
 
     checks = (_bottom_checks(f, weekly, vix) + _stage1_checks(f) + _stage2_checks(f)

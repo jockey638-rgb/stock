@@ -333,3 +333,31 @@ def test_toss_links_in_summary_and_detail(fake_yahoo):
     assert [b.proto.url for b in buttons] == ["https://www.tossinvest.com/stocks/A005930/order"]
     at.selectbox(key="detail_sel").set_value("SPY").run()
     assert at.get("link_button")[0].proto.url.endswith("/stocks/SPY/order")
+
+
+def test_analysis_is_cached_between_reruns(fake_yahoo, monkeypatch):
+    from stockscan import timing
+
+    calls = []
+    real = timing.analyze_full
+
+    def counting(*a, **k):
+        calls.append(k.get("ticker"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(timing, "analyze_full", counting)
+    at = _app()
+    first = len(calls)
+    assert first == 3
+    at = click(at, "분석하기")
+    at.selectbox(key="detail_sel").set_value("SPY").run()
+    assert len(calls) == first  # 같은 시세·옵션이면 다시 계산하지 않음
+    assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
+
+
+def test_verdict_styles_cover_all_codes():
+    import ast
+    src = Path(APP).read_text(encoding="utf-8")
+    styles = ast.literal_eval(src.split("VERDICT_STYLE = ", 1)[1].split("\n}\n", 1)[0] + "\n}")
+    from stockscan.timing import RANK
+    assert set(RANK) <= set(styles)

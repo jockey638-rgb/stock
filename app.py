@@ -21,12 +21,13 @@ from stockscan import report
 from stockscan import watchlist_file as wf
 from stockscan.backtest import CRITERIA as BT_CRITERIA
 from stockscan.backtest import MARK as BT_MARK
-from stockscan.backtest import Episode, evaluate, walk_forward
+from stockscan.backtest import Episode, evaluate, period_for
 from stockscan.backtest import summary_row as bt_summary_row
 from stockscan.backtest import to_markdown as bt_markdown
 from stockscan.chart import build_backtest_figure, build_figure, build_recent_bottom_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
-from stockscan.signals import GROUPS, Analysis, _price, analyze
+from stockscan.signals import GROUPS, Analysis, _price, bottom_history
+from stockscan.timing import analyze_full
 from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many, toss_url,
                                 resolve_one, search_local, search_yahoo)
 
@@ -38,7 +39,7 @@ MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-29 · 토스 링크·저점 신호 그래프"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-29 · 저점 확인·추가 하락 범위"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -46,6 +47,7 @@ VERDICT_STYLE = {
     "stage2": ("green", ":material/north_east:"),
     "stage1": ("blue", ":material/arrow_upward:"),
     "bottoming": ("orange", ":material/vertical_align_bottom:"),
+    "bottom_confirmed": ("violet", ":material/check_circle:"),
     "downtrend": ("red", ":material/trending_down:"),
     "mixed": ("gray", ":material/trending_flat:"),
 }
@@ -478,8 +480,8 @@ def render_detail(a: Analysis, links: bool = True) -> None:
 
     st.plotly_chart(build_figure(a, theme=theme_type()), theme="streamlit",
                     config={"displayModeBar": False, "scrollZoom": False}, key=f"chart-{a.ticker}")
-    st.caption("빨강=상승·파랑=하락 · ▲▼ 판단에 쓴 최근 스윙 저점·고점 · 점선=무효화 기준 · "
-               "드래그로 이동, 더블클릭으로 원위치")
+    st.caption("빨강=상승·파랑=하락 · ▲▼ 판단에 쓴 최근 스윙 저점·고점 · 회색 점선=무효화 기준 · "
+               "청록 점선=저점 확인 기준 또는 추가 하락 범위 · 드래그로 이동, 더블클릭으로 원위치")
 
     left, right = st.columns(2)
     for i, g in enumerate(GROUPS):
@@ -525,17 +527,12 @@ RECENT_DAYS = 10
 
 def recent_bottom_table(results: list[Analysis], opts: dict) -> tuple[pd.DataFrame, list[str]]:
     """최근 10거래일 각 날짜에 그날까지의 데이터로 다시 계산한 저점 신호 점수(%)."""
-    period, market, bench_raw = opts["period"], opts["market"], opts["bench"]
+    period, market = opts["period"], opts["market"]
     vix = load_close("^VIX", period) if market else None
     per = []
     for a in results:
         df = a.frame[["Open", "High", "Low", "Close", "Volume"]]
-        bench_t = bench_raw or default_benchmark(a.ticker)
-        bench = load_close(bench_t, period) if market and bench_t != a.ticker.upper() else None
-        start = df.index[max(0, len(df) - RECENT_DAYS)]
-        tl = walk_forward(df, start, df.index[-1], bench=bench, vix=vix, ticker=a.ticker,
-                          min_history=60, lookback=None)
-        per.append((a, tl))
+        per.append((a, bottom_history(a.frame, df, a.ticker, vix, days=RECENT_DAYS)))
     dates = sorted({d for _, tl in per for d in tl.index})[-RECENT_DAYS:]
     cols = [f"{d:%m-%d}" for d in dates]
     rows = []
@@ -640,9 +637,11 @@ def run_backtest() -> None:
     eps: list[Episode] = []
     if found and dates:
         total = len(found) * len(dates)
-        bar = st.progress(0.0, text=f"시세를 가져오는 중... ({len(found)}종목, 5년치)")
-        fetched = load_many([f.ticker for f in found], "5y")
-        vix = load_close("^VIX", "5y")
+        period = period_for(dates)  # 2018·2020 같은 옛 날짜면 10년치 이상
+        bar = st.progress(0.0, text=f"시세를 가져오는 중... ({len(found)}종목, "
+                          f"{ {'5y': '5년치', '10y': '10년치'}.get(period, '전체 기간')})")
+        fetched = load_many([f.ticker for f in found], period)
+        vix = load_close("^VIX", period)
         n = 0
         for it, (sym, ticker, df, err) in zip(found, fetched):
             name = it.name or ss.names.get(sym, "") or sym
@@ -651,7 +650,7 @@ def run_backtest() -> None:
                 n += len(dates)
                 continue
             bench_t = default_benchmark(ticker)
-            bench = load_close(bench_t, "5y") if bench_t != ticker.upper() else None
+            bench = load_close(bench_t, period) if bench_t != ticker.upper() else None
             for d in dates:
                 bar.progress(n / total, text=f"{name} · {d:%Y-%m} 저점 구간 분석 중... ({n + 1}/{total})")
                 eps.append(evaluate(df, d, ticker=ticker, name=name, bench=bench, vix=vix))
@@ -771,20 +770,34 @@ if view == VIEW_BT:
     st.stop()
 
 
+@st.cache_resource(show_spinner=False)
+def _analysis_cache() -> dict:
+    return {}
+
+
 def analyze_jobs(jobs: list[tuple[str, str, pd.DataFrame]], period: str, bench_raw: str,
                  use_market: bool) -> list[Analysis]:
+    """분석 (오늘 판단 + 저점 구간 추적 + 판단 2일 확인). 같은 시세·옵션이면 이전 결과를 재사용."""
     vix = load_close("^VIX", period) if use_market else None
+    cache = _analysis_cache()
+    if len(cache) > 300:
+        cache.clear()
     results = []
     for ticker, name, df in jobs:
         bench_t = bench_raw or default_benchmark(ticker)
         bench = load_close(bench_t, period) if use_market and bench_t != ticker.upper() else None
+        key = (ticker, name, period, bench_t, use_market, len(df), df.index[-1],
+               float(df["Close"].iloc[-1]), None if vix is None else vix.index[-1])
+        if key in cache:
+            results.append(cache[key])
+            continue
         try:
-            results.append(analyze(df, ticker=ticker, bench=bench, vix=vix, bench_name=bench_t,
-                                   name=name))
+            a = analyze_full(df, ticker=ticker, bench=bench, vix=vix, bench_name=bench_t, name=name)
+            cache[key] = a
+            results.append(a)
         except ValueError as e:
             st.error(f"{name or ticker}: {e}")
     return results
-
 
 if source == "CSV 업로드":
     if not ss.get("csv_ran") or upload is None:

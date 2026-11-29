@@ -9,7 +9,7 @@ import pandas as pd
 
 from . import report
 from .data import DataError, YahooSource, default_benchmark, fetch, load_csv
-from .signals import analyze
+from .timing import analyze_full
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         bench_t = args.benchmark or default_benchmark(ticker)
         bench = None if bench_t.upper() == ticker.upper() else series(bench_t)
         try:
-            results.append(analyze(df, ticker=ticker, bench=bench, vix=vix, bench_name=bench_t))
+            results.append(analyze_full(df, ticker=ticker, bench=bench, vix=vix, bench_name=bench_t))
         except ValueError as e:
             print(f"[오류] {ticker}: {e}", file=sys.stderr)
 
