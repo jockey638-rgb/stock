@@ -18,3 +18,4 @@ SPY       SPDR S&P 500 ETF
 095340.KQ ISC
 079550.KS LIG디펜스앤에어로스페이스
 SOXX      iShares Semiconductor ETF
+QQQ       Invesco QQQ (나스닥 100)
