@@ -166,3 +166,14 @@ def test_resolve_one_raw_tickers_and_codes():
     assert resolve_one(BUILTIN, "PLTRX").ticker == "PLTRX"  # 목록에 없어도 티커 형태면 허용
     assert resolve_one(BUILTIN, "samsungelectronics") is None  # 티커 형태가 아닌 영문 단어
     assert resolve_one(BUILTIN, "") is None
+
+
+def test_toss_url():
+    from stockscan.universe import toss_url
+    base = "https://www.tossinvest.com/stocks/"
+    assert toss_url("005930.KS") == base + "A005930/order"
+    assert toss_url("058470.kq") == base + "A058470/order"  # 코스닥, 소문자도
+    assert toss_url("QQQ") == base + "QQQ/order"
+    assert toss_url("BRK-B") == base + "BRK.B/order"  # 토스 표기
+    for t in ("^KS11", "^GSPC", "7203.T", "0700.HK", "EURUSD=X", "", "005930"):
+        assert toss_url(t) is None, t

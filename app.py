@@ -24,10 +24,10 @@ from stockscan.backtest import MARK as BT_MARK
 from stockscan.backtest import Episode, evaluate, walk_forward
 from stockscan.backtest import summary_row as bt_summary_row
 from stockscan.backtest import to_markdown as bt_markdown
-from stockscan.chart import build_backtest_figure, build_figure
+from stockscan.chart import build_backtest_figure, build_figure, build_recent_bottom_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
 from stockscan.signals import GROUPS, Analysis, _price, analyze
-from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many,
+from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many, toss_url,
                                 resolve_one, search_local, search_yahoo)
 
 st.set_page_config(page_title="저점·상승전환 스캐너", page_icon="📈", layout="wide")
@@ -38,7 +38,7 @@ MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-28 · 토큰 진단"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-29 · 토스 링크·저점 신호 그래프"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -451,7 +451,7 @@ def options_summary() -> str:
 
 # ───────────────────────── 결과 화면 ─────────────────────────
 
-def render_detail(a: Analysis) -> None:
+def render_detail(a: Analysis, links: bool = True) -> None:
     color, icon = VERDICT_STYLE.get(a.verdict_code, ("gray", None))
     head_l, head_r = st.columns([3, 2], vertical_alignment="center")
     with head_l:
@@ -460,6 +460,10 @@ def render_detail(a: Analysis) -> None:
     with head_r:
         st.badge(a.verdict, color=color, icon=icon)
         st.caption(f"와인스타인: {a.weinstein[1]}")
+        url = toss_url(a.ticker) if links else None
+        if url:
+            st.link_button("토스증권에서 보기", url, icon=":material/open_in_new:",
+                           help="토스증권 웹(tossinvest.com)의 이 종목 상세 화면을 새 탭으로 엽니다")
 
     for n in a.notes:
         st.markdown(f"- {n}")
@@ -562,35 +566,49 @@ def render_recent_bottom(results: list[Analysis], opts: dict) -> None:
         st.rerun()
     if shown:
         _, table, cols = data
-        st.caption("각 날짜에 **그날까지의 데이터만으로** 다시 계산한 저점 신호 점수입니다. "
-                   "50% 이상이면 '저점 구간 후보'. 변화 = 10거래일 전 대비 (%p).")
-        cfg = {c: st.column_config.ProgressColumn(c, format="%d%%", min_value=0, max_value=100,
-                                                  width="small") for c in cols}
-        cfg["변화"] = st.column_config.TextColumn("10일 변화", width="small")
-        st.dataframe(table, hide_index=True, width="stretch", column_config=cfg,
-                     column_order=["이름", "변화", *cols], key="recent_bottom_table")
+        view = st.segmented_control("보기 방식", ["표", "그래프"], default="표", required=True,
+                                    key="recent_bottom_view", label_visibility="collapsed")
+        if view == "그래프":
+            st.caption("각 날짜에 **그날까지의 데이터만으로** 다시 계산한 저점 신호 점수입니다. "
+                       "점선 = 50% ('저점 구간 후보' 기준), 점 = 50% 이상인 날. 최근 값이 높은 종목부터.")
+            st.plotly_chart(build_recent_bottom_figure(table, cols, theme=theme_type()),
+                            theme="streamlit", config={"displayModeBar": False},
+                            key="recent_bottom_chart")
+        else:
+            st.caption("각 날짜에 **그날까지의 데이터만으로** 다시 계산한 저점 신호 점수입니다. "
+                       "50% 이상이면 '저점 구간 후보'. 변화 = 10거래일 전 대비 (%p).")
+            cfg = {c: st.column_config.ProgressColumn(c, format="%d%%", min_value=0, max_value=100,
+                                                      width="small") for c in cols}
+            cfg["변화"] = st.column_config.TextColumn("10일 변화", width="small")
+            st.dataframe(table, hide_index=True, width="stretch", column_config=cfg,
+                         column_order=["이름", "변화", *cols], key="recent_bottom_table")
 
 
-def render_results(results: list[Analysis], opts: dict) -> None:
+def render_results(results: list[Analysis], opts: dict, links: bool = True) -> None:
+    """links: 토스증권 링크 표시 (CSV 업로드는 티커가 아니라 표시 이름이라 끔)."""
     if len(results) == 1:
         render_recent_bottom(results, opts)
-        render_detail(results[0])
+        render_detail(results[0], links=links)
         return
     st.markdown(f"#### 요약 · {len(results)}종목")
     st.caption("행을 누르면 아래에 그 종목의 상세 분석이 나옵니다. 열 이름을 누르면 정렬됩니다.")
     ss.result_tickers = [a.ticker for a in results]
     summary = pd.DataFrame([report.summary_row(a) for a in results])
+    summary["토스"] = [toss_url(a.ticker) if links else None for a in results]
     st.dataframe(summary, hide_index=True, width="stretch", key="summary_table",
                  on_select=_pick_from_table, selection_mode="single-row",
                  column_order=("이름", "판단", "저점", "1단계", "2단계", "3단계", "종가",
-                               "와인스타인", "기준일", "종목"),
-                 column_config={"종가": st.column_config.NumberColumn(format="accounting")})
+                               "와인스타인", "기준일", "종목", "토스"),
+                 column_config={"종가": st.column_config.NumberColumn(format="accounting"),
+                                "토스": st.column_config.LinkColumn(
+                                    "토스증권", display_text="열기 ↗", width="small",
+                                    help="토스증권 상세 화면을 새 탭으로 엽니다")})
     render_recent_bottom(results, opts)
     by = {a.ticker: a for a in results}
     if ss.get("detail_sel") not in by:
         ss.detail_sel = results[0].ticker
     st.selectbox("상세 보기", list(by), key="detail_sel", format_func=lambda t: by[t].title)
-    render_detail(by[ss.detail_sel])
+    render_detail(by[ss.detail_sel], links=links)
 
 
 # ───────────────────────── 백테스트 ─────────────────────────
@@ -801,6 +819,6 @@ else:
                 st.caption(f)
 
 if results:
-    render_results(results, opts)
+    render_results(results, opts, links=source == "Yahoo Finance")
     st.divider()
     st.caption(report.DISCLAIMER + " 기준값은 흔히 쓰는 경험칙이며 종목·시장에 따라 맞지 않을 수 있습니다.")

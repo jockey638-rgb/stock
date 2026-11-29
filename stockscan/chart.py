@@ -199,3 +199,57 @@ def build_backtest_figure(ep, theme: str = "light") -> go.Figure:
     fig.update_yaxes(title_text="판단", range=[-0.3, 4.3], tickvals=list(range(5)),
                      ticktext=STAGE_TICKS, row=3, col=1)
     return fig
+
+
+SURFACE = {"light": "#ffffff", "dark": "#0e1117"}  # Streamlit 배경 (겹친 점의 테두리용)
+
+
+def build_recent_bottom_figure(table: pd.DataFrame, cols: list[str], theme: str = "light",
+                               threshold: float = 50) -> go.Figure:
+    """최근 N거래일 저점 신호 점수(%)를 종목별 작은 패널(Small multiples)로 그린다.
+
+    table: '이름' 과 날짜 열(cols, 값은 0~100 또는 None) 이 있는 표.
+    종목 수가 많아도 색을 늘리지 않도록 한 가지 색(백테스트 차트의 저점 점수 색)만 쓰고,
+    기준선(50%) 이상인 날만 점으로 강조한다. 최근 값이 높은 종목부터 배치.
+    """
+    c = PALETTE.get(theme, PALETTE["light"])
+    surface = SURFACE.get(theme, SURFACE["light"])
+    color = c["ma60"]
+    data = table.copy()
+    data["_last"] = data[cols].apply(lambda r: next((v for v in reversed(r.tolist()) if pd.notna(v)), -1),
+                                     axis=1)
+    data = data.sort_values("_last", ascending=False, kind="stable")
+    n = len(data)
+    ncols = 1 if n == 1 else 2 if n <= 4 else 3
+    nrows = -(-n // ncols)
+    titles = [f"{r['이름']} · {int(r['_last'])}%" if r["_last"] >= 0 else f"{r['이름']} · -"
+              for _, r in data.iterrows()]
+    panel, gap = 130, 62  # 패널 높이·패널 사이 간격(px): 제목이 위 패널의 날짜 글자와 겹치지 않게
+    height = nrows * panel + (nrows - 1) * gap + 40
+    fig = make_subplots(rows=nrows, cols=ncols, shared_yaxes=True, subplot_titles=titles,
+                        horizontal_spacing=0.06,
+                        vertical_spacing=gap / (height - 40) if nrows > 1 else 0)
+    for i, (_, r) in enumerate(data.iterrows()):
+        row, col = i // ncols + 1, i % ncols + 1
+        ys = [None if pd.isna(r[x]) else float(r[x]) for x in cols]
+        fig.add_trace(go.Scatter(
+            # 한쪽 시장만 쉰 날(예: 미국 추수감사절)은 값이 없으므로 앞뒤를 이어 그린다
+            x=cols, y=ys, mode="lines", line=dict(color=color, width=2), connectgaps=True,
+            name=r["이름"], showlegend=False,
+            hovertemplate=f"{r['이름']}<br>%{{x}} · %{{y:.0f}}%<extra></extra>"), row=row, col=col)
+        hot = [(x, y) for x, y in zip(cols, ys) if y is not None and y >= threshold]
+        if hot:
+            fig.add_trace(go.Scatter(
+                x=[x for x, _ in hot], y=[y for _, y in hot], mode="markers", showlegend=False,
+                marker=dict(size=9, color=color, line=dict(width=2, color=surface)),
+                name=r["이름"], hoverinfo="skip"), row=row, col=col)
+        fig.add_hline(y=threshold, line=dict(color=c["axis"], width=1, dash="dash"), row=row, col=col)
+    fig.update_layout(height=height, margin=dict(l=8, r=8, t=28, b=12),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      hoverlabel=dict(font_size=12), dragmode=False)
+    fig.update_annotations(font=dict(color=c["ink"], size=12))
+    fig.update_xaxes(type="category", showgrid=False, linecolor=c["axis"], fixedrange=True,
+                     tickfont=dict(color=c["ink2"], size=10), tickvals=[cols[0], cols[-1]] if cols else None)
+    fig.update_yaxes(range=[0, 100], tickvals=[0, 50, 100], ticksuffix="%", gridcolor=c["grid"],
+                     zeroline=False, fixedrange=True, tickfont=dict(color=c["ink2"], size=10))
+    return fig

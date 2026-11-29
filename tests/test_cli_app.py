@@ -310,5 +310,26 @@ def test_recent_10_day_bottom_signal_button(fake_yahoo):
     # 값은 0~100 (%). 마지막 날 값이 현재 분석 점수와 같은지는 test_backtest 에서 확인
     assert all(0 <= v <= 100 for c in date_cols for v in df[c].dropna())
     assert df["변화"].str.endswith("%p").all()
+    # 그래프로 보기: 종목별 작은 패널 + 50% 기준선
+    at.segmented_control(key="recent_bottom_view").set_value("그래프").run()
+    assert not at.exception, at.exception
+    assert not any("변화" in d.value.columns for d in at.dataframe)
+    fig = json.loads(at.get("plotly_chart")[0].proto.spec)
+    titles = [a["text"] for a in fig["layout"]["annotations"]]
+    assert len(titles) == 3 and all(t.endswith("%") for t in titles)
+    at.segmented_control(key="recent_bottom_view").set_value("표").run()
+    assert any("변화" in d.value.columns for d in at.dataframe)
     at = click(at, "📊 최근 10일 저점 신호 % 숨기기")
     assert not any("변화" in d.value.columns for d in at.dataframe)
+
+
+def test_toss_links_in_summary_and_detail(fake_yahoo):
+    at = _app()
+    summary = next(d for d in at.dataframe if "판단" in d.value.columns).value
+    assert list(summary["토스"]) == ["https://www.tossinvest.com/stocks/A005930/order",
+                                     "https://www.tossinvest.com/stocks/A069500/order",
+                                     "https://www.tossinvest.com/stocks/SPY/order"]
+    buttons = at.get("link_button")
+    assert [b.proto.url for b in buttons] == ["https://www.tossinvest.com/stocks/A005930/order"]
+    at.selectbox(key="detail_sel").set_value("SPY").run()
+    assert at.get("link_button")[0].proto.url.endswith("/stocks/SPY/order")

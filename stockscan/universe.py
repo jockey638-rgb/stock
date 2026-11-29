@@ -380,3 +380,25 @@ def search_yahoo(query: str, limit: int = 8) -> list[Listing]:
             market = "코스닥"
         out.append(Listing(sym, name, market, kind))
     return out
+
+
+# ───────────────────────── 토스증권 링크 ─────────────────────────
+
+TOSS_BASE = "https://www.tossinvest.com/stocks"
+_KR_TICKER = re.compile(r"^([0-9A-Z]{6})\.(KS|KQ)$")
+_US_TICKER = re.compile(r"^[A-Z]{1,5}(-[A-Z]{1,2})?$")
+
+
+def toss_url(ticker: str) -> str | None:
+    """토스증권 종목 상세(주문) 화면 주소. 국내·미국 종목/ETF 만, 지수·기타 시장은 None.
+
+    국내는 'A'+6자리 코드, 미국은 티커를 그대로 쓰면 토스증권이 해당 종목으로 연결한다
+    (클래스 주식은 Yahoo 의 'BRK-B' 를 토스 표기 'BRK.B' 로 바꿈).
+    """
+    t = (ticker or "").strip().upper()
+    m = _KR_TICKER.match(t)
+    if m:
+        return f"{TOSS_BASE}/A{m.group(1)}/order"
+    if _US_TICKER.match(t):
+        return f"{TOSS_BASE}/{t.replace('-', '.')}/order"
+    return None
