@@ -19,3 +19,4 @@ SPY       SPDR S&P 500 ETF
 079550.KS LIG디펜스앤에어로스페이스
 SOXX      iShares Semiconductor ETF
 QQQ       Invesco QQQ (나스닥 100)
+SOXL      Direxion 반도체 3배 ETF
