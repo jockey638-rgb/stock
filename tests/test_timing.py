@@ -147,3 +147,49 @@ def test_analyze_full_matches_analyze_outside_episodes():
     a, b = T.analyze_full(df, ticker="TEST", vix=vix), S.analyze(df, ticker="TEST", vix=vix)
     assert a.watch is None and a.scores == b.scores
     assert a.raw_verdict_code == b.verdict_code
+
+
+# ───────── 신호 겹침 ─────────
+
+def w_df():
+    """상승 → 20% 하락(저점1) → 8% 반등 → 저점1보다 약간 높은 저점2 → 상승. 저점2 위치도 돌려줌."""
+    rets = np.r_[np.full(200, 0.001), np.full(20, -0.011), np.full(10, 0.008), np.full(9, -0.007),
+                 np.full(30, 0.006)]
+    return from_returns(rets, seed=1), 219 + 10 + 9
+
+
+def test_double_bottom_detected_after_second_low_is_confirmed():
+    df, p2 = w_df()
+    f = S.build_frame(df)
+    found = {k: S.double_bottom_recent(f.iloc[: p2 + k + 1])[0] for k in (3, 4, 13, 14)}
+    assert found == {3: False, 4: True, 13: True, 14: False}  # 4봉 뒤 확정, 10일 동안 유지
+    assert "사이 반등" in S.double_bottom_recent(f.iloc[: p2 + 5])[1]
+
+
+def test_v_shape_is_not_a_double_bottom():
+    v = from_returns(np.r_[np.full(200, 0.001), np.full(20, -0.011), np.full(40, 0.006)], seed=1)
+    f = S.build_frame(v)
+    assert not any(S.double_bottom_recent(f.iloc[: t + 1])[0] for t in range(220, 260))
+
+
+def test_overlap_labels_and_stats():
+    ov = T.Overlap(psych=True, chart=True, oversold=False, disp20=0.95, disp20_min=0.93,
+                   chart_detail="RSI 다이버전스")
+    assert ov.count == 2 and ov.label == "2/3 심리·차트" and ov.strong
+    assert "78%" in ov.note() and ov.note().startswith("신호 겹침 2/3")
+    weak = T.Overlap(psych=False, chart=True, oversold=True, disp20=0.88, disp20_min=0.86)
+    assert not weak.strong and "평소와 비슷" in weak.note()
+    one = T.Overlap(psych=True, chart=False, oversold=False, disp20=1.0, disp20_min=1.0)
+    assert one.label == "-" and one.note() is None
+
+
+def test_analyze_full_reports_overlap_in_crash():
+    df, vix = crash_df()
+    df, vix = df.iloc[:345], vix.iloc[:345]
+    a = T.analyze_full(df, ticker="TEST", vix=vix)
+    assert a.overlap is not None and a.overlap.psych  # VIX 45
+    assert "20일선 이격도" in a.context and "신호 겹침 (심리·차트·과매도)" in a.context
+    if a.overlap.count >= 2:
+        assert any(n.startswith("신호 겹침") for n in a.notes)
+    from stockscan.report import summary_row
+    assert summary_row(a)["겹침"] == a.overlap.label

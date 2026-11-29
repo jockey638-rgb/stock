@@ -163,3 +163,13 @@ def test_period_for_old_dates():
     assert bt.period_for(["2025-04-07", "2026-07-27"], today) == "5y"
     assert bt.period_for(["2018-12-24", "2025-04-08"], today) == "10y"
     assert bt.period_for(["2008-11-20"], today) == "max"
+
+
+def test_v_shape_overlap_is_tracked():
+    df, vix, bench, lp = v_shape()
+    ep = bt.evaluate(df, df.index[lp + 3], ticker="TEST", name="합성", bench=bench, vix=vix)
+    assert "overlap" in ep.timeline.columns
+    assert ep.overlap_max >= 2 and ep.overlap_first is not None  # VIX 38 + 급락(이격도)
+    assert -bt.NEAR_PRE <= ep.tdays(ep.overlap_first) <= 30
+    assert bt.summary_row(ep)["신호 겹침"].endswith(f"최대 {ep.overlap_max}/3")
+    assert "신호 겹침" in bt.to_text(ep)

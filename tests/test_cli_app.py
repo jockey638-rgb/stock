@@ -326,6 +326,7 @@ def test_recent_10_day_bottom_signal_button(fake_yahoo):
 def test_toss_links_in_summary_and_detail(fake_yahoo):
     at = _app()
     summary = next(d for d in at.dataframe if "판단" in d.value.columns).value
+    assert "겹침" in summary.columns  # 신호 겹침 (2개 이상일 때만 표시, 아니면 '-')
     assert list(summary["토스"]) == ["https://www.tossinvest.com/stocks/A005930/order",
                                      "https://www.tossinvest.com/stocks/A069500/order",
                                      "https://www.tossinvest.com/stocks/SPY/order"]

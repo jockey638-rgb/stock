@@ -66,6 +66,7 @@ class Analysis:
     raw_verdict_code: str = ""
     raw_verdict: str = ""
     watch: object | None = field(default=None, repr=False)
+    overlap: object | None = field(default=None, repr=False)  # timing.Overlap (신호 겹침)
 
     def group_checks(self, group: str) -> list[Check]:
         return [c for c in self.checks if c.group == group]
@@ -499,12 +500,43 @@ def bottom_history(f: pd.DataFrame, df: pd.DataFrame, ticker: str = "",
         v = v_all[v_all.index <= d] if v_all is not None else None
         checks = _bottom_checks(f.iloc[: p + 1], weekly_upto(df, wk_full, p), v)
         s = _score(checks)
+        on = {c.key: bool(c.passed) for c in checks}
         rows.append({"date": d, "close": float(f["Close"].iloc[p]),
                      "bottom": 0.0 if math.isnan(s.score) else float(s.score),
                      "bottom_n": s.passed, "bottom_total": s.total,
-                     "atr_pct": float(f["atr_pct"].iloc[p])})
+                     "atr_pct": float(f["atr_pct"].iloc[p]),
+                     "div": on.get("divergence", False), "vix_on": on.get("vix", False)})
     return pd.DataFrame(rows).set_index("date") if rows else pd.DataFrame(
-        columns=["close", "bottom", "bottom_n", "bottom_total", "atr_pct"])
+        columns=["close", "bottom", "bottom_n", "bottom_total", "atr_pct", "div", "vix_on"])
+
+
+def double_bottom_recent(f: pd.DataFrame, days: int = 10) -> tuple[bool, str]:
+    """최근 days 거래일 안에 쌍바닥(W)이 완성됐는지 (그날까지의 데이터로).
+
+    두 번째 스윙 저점(앞뒤 4봉 중 최저, 4봉 뒤 확정)이 확정된 날 판정: 두 저점 간격 10~60거래일,
+    두 번째 저점이 첫 저점의 -3%~+10%, 그 사이 종가 반등 5% 이상, 첫 저점이 120일 고점 대비
+    -15% 이상 하락한 상태. (백테스트에서 쓴 정의와 같음)
+    """
+    low, close = f["Low"], f["Close"]
+    n = len(f)
+    left, right = 5, 3
+    lag = (left + right) // 2  # swing_points 는 가운데 창(앞뒤 4봉)이라 4봉 뒤에 확정
+    pos = np.flatnonzero(ind.swing_points(low, left=left, right=right, kind="low").to_numpy())
+    max120 = close.rolling(120, min_periods=60).max().to_numpy()
+    lv, cv = low.to_numpy(), close.to_numpy()
+    for k in range(len(pos) - 1, 0, -1):
+        p1, p2 = int(pos[k - 1]), int(pos[k])
+        if p2 + lag > n - 1:
+            continue  # 아직 확정 안 됨
+        if p2 + lag < n - days:
+            break
+        l1, l2 = lv[p1], lv[p2]
+        bounce = cv[p1:p2 + 1].max()
+        declined = not np.isnan(max120[p1]) and cv[p1] <= 0.85 * max120[p1]
+        if 10 <= p2 - p1 <= 60 and 0.97 * l1 <= l2 <= 1.10 * l1 and bounce >= 1.05 * l1 and declined:
+            return True, (f"저점 {_price(l1)}({_date(f.index[p1])}) → {_price(l2)}({_date(f.index[p2])}), "
+                          f"사이 반등 {_pct(bounce / l1 - 1)}")
+    return False, ""
 
 
 # ───────────────────────── 종합 ─────────────────────────

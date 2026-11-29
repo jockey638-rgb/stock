@@ -15,6 +15,9 @@
      37% — 50% 첫 도달 시점 기준은 84%)
 2. 판단 2일 확인: 1단계 이상이 걸린 판단 변경은 이틀 연속 같은 판단일 때만 바꾼다
    (하락·혼조·저점 사이 변경은 바로 반영). 판단이 바뀌는 횟수 −41%, 이후 성과는 같거나 조금 나음.
+3. 신호 겹침: 심리(VIX 30↑) · 차트(RSI 다이버전스 또는 쌍바닥, 최근 10일) · 과매도(20일선 이격도 90 이하,
+   최근 10일) 중 몇 개가 겹쳤는지. 유튜브에서 흔히 말하는 '2~3개 신호가 겹칠 때'를 검증한 결과
+   (아래 OVERLAP_STATS) 와 함께 보여 준다.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from dataclasses import dataclass, replace
 import pandas as pd
 
 from .signals import (MIN_BARS, Analysis, _price, align_vix, analyze_frame, bottom_history,
-                      build_frame)
+                      build_frame, double_bottom_recent)
 
 BOTTOM_TH = 0.5  # 저점 구간 후보 기준 (signals._verdict 와 같음)
 EPISODE_GAP = 20  # 마지막 50% 이상인 날부터 이 거래일 수가 지나면 구간 종료
@@ -37,6 +40,73 @@ HISTORY_SHORT, HISTORY_LONG = 21, 60  # 저점 점수 이력: 평소엔 21일, �
 
 RANK = {"downtrend": 0, "mixed": 0, "bottoming": 1, "bottom_confirmed": 1,
         "stage1": 2, "stage2": 3, "stage3": 4}
+
+OVERSOLD_DISP = 0.90  # 20일선 이격도 90 이하 = 과매도
+OVERLAP_DAYS = 10
+# 10년 일별 백테스트 (2017-12 ~ 2026-11, 7종목): 겹침이 새로 생긴 날 산 뒤 20거래일
+# (아무 날이나 샀을 때 오른 비율 60%)
+OVERLAP_STATS = {
+    frozenset({"심리", "차트", "과매도"}): "과거 15번 · 20일 뒤 오른 비율 80% · 5% 넘게 더 빠진 비율 33%",
+    frozenset({"심리", "차트"}): "과거 51번 · 20일 뒤 오른 비율 78% · 5% 넘게 더 빠진 비율 35%",
+    frozenset({"심리", "과매도"}): ("과거 35번 · 20일 뒤 오른 비율 63% · 60일 평균 +40%였지만 "
+                                 "54%는 5% 넘게 더 빠짐"),
+    frozenset({"차트", "과매도"}): "과거 31번 · 20일 뒤 오른 비율 61% (평소와 비슷, VIX 공포 없이 겹친 경우)",
+}
+
+
+@dataclass(frozen=True)
+class Overlap:
+    """저점 신호 겹침 (그날까지의 데이터로)."""
+    psych: bool  # 심리: 최근 10일 VIX 최고 30 이상
+    chart: bool  # 차트: 최근 10일 안 RSI 다이버전스 또는 쌍바닥
+    oversold: bool  # 과매도: 최근 10일 안 20일선 이격도 90 이하
+    disp20: float  # 오늘 20일선 이격도 (종가/20일선, 0.9 = 90)
+    disp20_min: float  # 최근 10일 최저
+    chart_detail: str = ""
+
+    @property
+    def names(self) -> list[str]:
+        return [n for n, ok in (("심리", self.psych), ("차트", self.chart), ("과매도", self.oversold)) if ok]
+
+    @property
+    def count(self) -> int:
+        return len(self.names)
+
+    @property
+    def label(self) -> str:
+        """요약 표용: 2개 이상일 때만 (예: '2/3 심리·차트')."""
+        return f"{self.count}/3 {'·'.join(self.names)}" if self.count >= 2 else "-"
+
+    @property
+    def strong(self) -> bool:
+        """과거 성과가 평소보다 뚜렷하게 좋았던 겹침 (심리 + 차트 포함)."""
+        return self.psych and self.chart
+
+    def note(self) -> str | None:
+        if self.count < 2:
+            return None
+        parts = []
+        if self.psych:
+            parts.append("심리(VIX 30↑)")
+        if self.chart:
+            parts.append(f"차트({self.chart_detail})" if self.chart_detail else "차트")
+        if self.oversold:
+            parts.append(f"과매도(20일선 이격도 최저 {self.disp20_min * 100:.0f})")
+        stats = OVERLAP_STATS.get(frozenset(self.names), "")
+        return f"신호 겹침 {self.count}/3: " + " · ".join(parts) + (f" — {stats}" if stats else "")
+
+
+def overlap_at(f: pd.DataFrame, hist: pd.DataFrame) -> Overlap:
+    """f: 그날까지의 지표 표, hist: 같은 날로 끝나는 저점 점수 이력(div, vix_on 열)."""
+    recent = hist.iloc[-OVERLAP_DAYS:] if hist is not None and len(hist) else None
+    psych = bool(recent["vix_on"].iloc[-1]) if recent is not None and "vix_on" in recent else False
+    div = bool(recent["div"].any()) if recent is not None and "div" in recent else False
+    w, w_detail = double_bottom_recent(f, OVERLAP_DAYS)
+    disp = (f["Close"] / f["sma20"]).iloc[-OVERLAP_DAYS:]
+    dmin = float(disp.min()) if disp.notna().any() else float("nan")
+    detail = " · ".join(x for x in (("RSI 다이버전스" if div else ""), (f"쌍바닥 {w_detail}" if w else "")) if x)
+    return Overlap(psych=psych, chart=div or w, oversold=bool(_ok(dmin) and dmin <= OVERSOLD_DISP),
+                   disp20=float(disp.iloc[-1]), disp20_min=dmin, chart_detail=detail)
 
 
 @dataclass(frozen=True)
@@ -210,7 +280,13 @@ def analyze_full(df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = N
     days = [apply_watch(a.verdict_code, a.verdict, a.notes, states.get(a.last_date)) for a in raws]
     code, text, notes, _ = finalize(days)[-1]
     a = raws[-1]
+    ov = overlap_at(f, hist)
+    if ov.note():
+        notes = list(notes) + [ov.note()]
     ctx = dict(a.context)
+    ctx["20일선 이격도"] = (f"{ov.disp20 * 100:.1f} · 최근 10일 최저 {ov.disp20_min * 100:.1f}"
+                        f" (90 이하면 과매도)")
+    ctx["신호 겹침 (심리·차트·과매도)"] = (f"{ov.count}/3" + (f" · {'·'.join(ov.names)}" if ov.names else ""))
     peak = bottom_peak(hist)
     if peak is not None:
         today = a.scores["bottom"].score
@@ -218,4 +294,4 @@ def analyze_full(df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = N
                                     + (f" · 오늘 {today * 100:.0f}%" if _ok(today) else ""))
     return replace(a, verdict_code=code, verdict=text, notes=notes, context=ctx,
                    raw_verdict_code=a.verdict_code, raw_verdict=a.verdict,
-                   watch=states.get(a.last_date))
+                   watch=states.get(a.last_date), overlap=ov)

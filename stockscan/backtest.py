@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .signals import align_vix, analyze
-from .timing import RANK, apply_watch, finalize, watch_series
+from .signals import align_vix, analyze, double_bottom_recent
+from .timing import OVERLAP_DAYS, OVERSOLD_DISP, RANK, apply_watch, finalize, watch_series
 
 LOOKBACK_BARS = 750  # 매일 최근 3년(앱 기본 기간)만 써서 앱과 같은 조건으로 계산
 SEARCH = 15  # 입력한 날짜 ±15거래일 안에서 실제 저점(최저 종가)을 찾음
@@ -70,6 +70,8 @@ def walk_forward(df: pd.DataFrame, start, end, bench: pd.Series | None = None,
         v = vix.loc[:d] if vix is not None else None
         a = analyze(sub, ticker=ticker, bench=b, vix=v)
         days.append((a.verdict_code, a.verdict, a.notes))
+        on = {c.key: bool(c.passed) for c in a.group_checks("bottom")}
+        disp = (a.frame["Close"] / a.frame["sma20"]).iloc[-OVERLAP_DAYS:]
         rows.append({
             "date": d, "close": a.last_close,
             "bottom": _sc(a, "bottom"), "s1": _sc(a, "stage1"),
@@ -78,6 +80,9 @@ def walk_forward(df: pd.DataFrame, start, end, bench: pd.Series | None = None,
             "bottom_hits": [c.label for c in a.group_checks("bottom") if c.passed],
             "bottom_n": a.scores["bottom"].passed, "bottom_total": a.scores["bottom"].total,
             "atr_pct": float(a.frame["atr_pct"].iloc[-1]),
+            "vix_on": on.get("vix", False), "div": on.get("divergence", False),
+            "w_recent": double_bottom_recent(a.frame, OVERLAP_DAYS)[0],
+            "oversold": bool(disp.min() <= OVERSOLD_DISP) if disp.notna().any() else False,
         })
     if not rows:
         return pd.DataFrame()
@@ -93,6 +98,8 @@ def walk_forward(df: pd.DataFrame, start, end, bench: pd.Series | None = None,
     tl["watch_low"] = [w.low_close if w else np.nan for w in states]
     tl["range_mid"] = [w.range_mid if w else np.nan for w in states]
     tl["range_high"] = [w.range_high if w else np.nan for w in states]
+    chart = tl["div"].astype(bool).rolling(OVERLAP_DAYS, min_periods=1).max().astype(bool) | tl["w_recent"]
+    tl["overlap"] = tl["vix_on"].astype(int) + chart.astype(int) + tl["oversold"].astype(int)
     return tl.loc[pd.Timestamp(start):]
 
 
@@ -136,6 +143,8 @@ class Episode:
     # 시차·가격 보정 (timing.py)
     confirm_date: pd.Timestamp | None = None  # 실제 저점 당일~30거래일 뒤 첫 저점 확인(잠정) 날
     early_confirms: int = 0  # 실제 저점 10거래일 전부터 그 전날까지 나왔다가 저점에서 무효가 된 확인 횟수
+    overlap_first: pd.Timestamp | None = None  # 저점 10일 전 ~ 30일 후 처음으로 신호 2개 이상 겹친 날
+    overlap_max: int = 0  # 그 구간 최대 겹침 수
     confirm_gain: float = float("nan")  # 확인 날 종가가 실제 저점보다 몇 % 위
     watch_start: pd.Timestamp | None = None  # 실제 저점이 속한 저점 구간의 시작(50% 첫 도달)
     range_mid: float = float("nan")  # 그 날 기준 추가 하락 범위 (중앙 · 80%)
@@ -209,6 +218,10 @@ def evaluate(df: pd.DataFrame, target, ticker: str = "", name: str = "",
     if pd.notna(tl.loc[low, "watch_start"]):
         ep.watch_start = tl.loc[low, "watch_start"]
         ep.range_mid, ep.range_high = float(tl.loc[low, "range_mid"]), float(tl.loc[low, "range_high"])
+    ov = tl["overlap"].iloc[max(0, lp - NEAR_PRE): lp + 31]
+    ep.overlap_max = int(ov.max()) if len(ov) else 0
+    if (ov >= 2).any():
+        ep.overlap_first = ov.index[(ov >= 2).to_numpy()][0]
     conf = tl["confirmed"]
     new = conf & ~conf.shift(1, fill_value=False)
     ep.early_confirms = int(new.iloc[max(0, lp - NEAR_PRE): lp].sum())
@@ -287,6 +300,13 @@ def _confirm_text(ep: Episode) -> str:
             + _early_text(ep))
 
 
+def _overlap_text(ep: Episode) -> str:
+    if ep.overlap_first is None:
+        return f"저점 10일 전 ~ 30일 후에 없음 (최대 {ep.overlap_max}/3)"
+    return (f"{_d(ep.overlap_first)} ({_rel(ep, ep.overlap_first)}) 처음 · 구간 최대 {ep.overlap_max}/3"
+            f" · 실제 저점보다 {_pct(float(ep.timeline.loc[ep.overlap_first, 'close']) / ep.low_close - 1)}")
+
+
 def _range_text(ep: Episode) -> str:
     if ep.watch_start is None or not (ep.range_high == ep.range_high):
         return "저점이 저점 구간(50% 이상) 안에 없음"
@@ -307,6 +327,8 @@ def summary_row(ep: Episode) -> dict:
     row["저점 확인"] = (("-" if ep.confirm_date is None
                      else f"{ep.tdays(ep.confirm_date):+d}일 · 저점보다 {_pct(ep.confirm_gain)}")
                     + (f" · 조기 {ep.early_confirms}회" if ep.early_confirms else ""))
+    row["신호 겹침"] = ("-" if ep.overlap_first is None else
+                     f"{ep.tdays(ep.overlap_first):+d}일 · 최대 {ep.overlap_max}/3")
     row["상승 신호"] = f"{MARK[ep.up_verdict]} {ep.up_verdict}"
     for k in (1, 2, 3):
         d = ep.stage_dates.get(k)
@@ -329,6 +351,7 @@ def to_text(ep: Episode) -> str:
              f"  저점 신호가 가장 많이 켜진 날: {_most_text(ep)}",
              f"     켜진 항목: {', '.join(ep.most_hits) or '없음'}",
              f"  저점 확인(잠정): {_confirm_text(ep)}",
+             f"  신호 겹침(2개 이상): {_overlap_text(ep)}",
              f"  추가 하락 범위: {_range_text(ep)}",
              f"  상승 신호: {MARK[ep.up_verdict]} {ep.up_verdict}"]
     for k in (1, 2, 3):
@@ -358,6 +381,7 @@ def to_markdown(ep: Episode) -> str:
              f"- **저점 신호가 가장 많이 켜진 날**: {_most_text(ep)}",
              f"  - 켜진 항목: {', '.join(ep.most_hits) or '없음'}",
              f"- **저점 확인(잠정)**: {_confirm_text(ep)}",
+             f"- **신호 겹침(2개 이상)**: {_overlap_text(ep)}",
              f"- **추가 하락 범위**: {_range_text(ep)}",
              f"- **상승 신호 {MARK[ep.up_verdict]} {ep.up_verdict}**"]
     for k in (1, 2, 3):
@@ -390,6 +414,8 @@ CRITERIA = """
   그날 종가가 실제 저점보다 몇 % 위였는지. '조기'는 저점 전에 확인됐다가 저점이 깨지며 무효가 된 횟수
 - **추가 하락 범위**: 저점 신호가 50%를 처음 넘은 날 종가에서 하루 평균 진폭(ATR, 가격 대비 %)의
   1.4배(과거 중앙값) · 3.1배(과거 80%)만큼 내린 가격
+- **신호 겹침**: 심리(VIX 30↑) · 차트(최근 10일 RSI 다이버전스 또는 쌍바닥) · 과매도(최근 10일 20일선
+  이격도 90 이하) 중 2개 이상이 처음 겹친 날 (실제 저점 10일 전 ~ 30일 후)과 그 구간 최대 겹침 수
 - **판단(1·2·3단계)**: 1단계 이상이 걸린 판단 변경은 이틀 연속일 때만 반영 (앱과 같음)
 - 한국 종목은 미국 VIX 를 하루 늦춰 씁니다 (미국 장은 한국 장이 끝난 뒤 열림)
 - 매일 '그날까지의 데이터만'(최근 3년) 써서 다시 계산하므로 미래 정보를 쓰지 않습니다.

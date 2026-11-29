@@ -53,6 +53,7 @@ def summary_row(a: Analysis) -> dict:
         "종가": a.last_close,
         "판단": a.verdict,
         "저점": score_text(a, "bottom"),
+        "겹침": a.overlap.label if getattr(a, "overlap", None) is not None else "-",
         "1단계": score_text(a, "stage1"),
         "2단계": score_text(a, "stage2"),
         "3단계": score_text(a, "stage3"),

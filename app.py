@@ -39,7 +39,7 @@ MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-29 · 저점 확인·추가 하락 범위"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-29 · 신호 겹침·20일 이격도"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -461,6 +461,10 @@ def render_detail(a: Analysis, links: bool = True) -> None:
         st.caption(f"기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}")
     with head_r:
         st.badge(a.verdict, color=color, icon=icon)
+        ov = getattr(a, "overlap", None)
+        if ov is not None and ov.count >= 2:
+            st.badge(f"신호 겹침 {ov.label}", color="green" if (ov.strong or ov.count == 3) else "gray",
+                     icon=":material/stacks:")
         st.caption(f"와인스타인: {a.weinstein[1]}")
         url = toss_url(a.ticker) if links else None
         if url:
@@ -594,9 +598,12 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
     summary["토스"] = [toss_url(a.ticker) if links else None for a in results]
     st.dataframe(summary, hide_index=True, width="stretch", key="summary_table",
                  on_select=_pick_from_table, selection_mode="single-row",
-                 column_order=("이름", "판단", "저점", "1단계", "2단계", "3단계", "종가",
+                 column_order=("이름", "판단", "저점", "겹침", "1단계", "2단계", "3단계", "종가",
                                "와인스타인", "기준일", "종목", "토스"),
                  column_config={"종가": st.column_config.NumberColumn(format="accounting"),
+                                "겹침": st.column_config.TextColumn(
+                                    "신호 겹침", help="심리(VIX 30↑)·차트(RSI 다이버전스·쌍바닥)·과매도(20일선 "
+                                    "이격도 90↓) 중 최근 10일 안에 2개 이상 겹치면 표시"),
                                 "토스": st.column_config.LinkColumn(
                                     "토스증권", display_text="열기 ↗", width="small",
                                     help="토스증권 상세 화면을 새 탭으로 엽니다")})
