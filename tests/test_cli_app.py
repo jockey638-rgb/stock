@@ -364,3 +364,15 @@ def test_verdict_styles_cover_all_codes():
     styles = ast.literal_eval(src.split("VERDICT_STYLE = ", 1)[1].split("\n}\n", 1)[0] + "\n}")
     from stockscan.timing import RANK
     assert set(RANK) <= set(styles)
+
+
+
+def test_backtest_default_dates():
+    from streamlit.testing.v1 import AppTest
+    import streamlit as st
+    st.cache_data.clear(); st.cache_resource.clear()
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.session_state["view"] = "🧪 백테스트"
+    at.run()
+    assert at.session_state["bt_dates"] == ("2018-12-24, 2019-05-31, 2020-03-20, "
+                                            "2022-10-14, 2025-04-08, 2026-11-20")

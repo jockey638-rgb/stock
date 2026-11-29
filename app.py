@@ -38,7 +38,7 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-29 · 강한 저점 신호(60%)"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-29 · 백테스트 기본 날짜 6개"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -616,7 +616,7 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
 
 VIEW_MAIN, VIEW_BT = "📈 분석", "🧪 백테스트"
 ss.setdefault("bt_symbols", "QQQ, SOXX, SOXL, KODEX 200, SK하이닉스")
-ss.setdefault("bt_dates", "2025-04-07, 2026-07-27")
+ss.setdefault("bt_dates", "2018-12-24, 2019-05-31, 2020-03-20, 2022-10-14, 2025-04-08, 2026-11-20")
 for _k in ("bt_symbols", "bt_dates"):  # 다른 화면에 다녀와도 입력값 유지
     ss[_k] = ss[_k]
 
@@ -711,7 +711,8 @@ with st.sidebar:
                       help="YYYY-MM-DD. 이 날짜 앞뒤 15거래일 안의 최저 종가를 실제 저점으로 잡습니다")
         st.button("백테스트 실행", type="primary", width="stretch",
                   on_click=lambda: ss.update(bt_run=True))
-        st.caption("시세는 5년치를 가져와 1시간 동안 캐시합니다. 결과는 다른 화면에 다녀와도 유지됩니다.")
+        st.caption("시세는 날짜에 맞춰 5년·10년치(더 오래되면 전체)를 가져와 1시간 동안 캐시합니다. "
+                   "결과는 다른 화면에 다녀와도 유지됩니다.")
     else:
         source = st.segmented_control("데이터", ["Yahoo Finance", "CSV 업로드"],
                                       default="Yahoo Finance", required=True)

@@ -6,7 +6,7 @@
 (스윙 고점·저점은 오른쪽 봉이 지나야 확정되므로 잘라서 계산해야 실제와 같다).
 
 명령줄:
-    python -m stockscan.backtest QQQ SOXX SOXL 069500 000660 --dates 2025-04-07 2026-07-27
+    python -m stockscan.backtest QQQ SOXX SOXL 069500 000660 --dates 2018-12-24 2019-05-31 2020-03-20 2022-10-14 2025-04-08 2026-11-20
 """
 
 from __future__ import annotations
