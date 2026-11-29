@@ -193,3 +193,17 @@ def test_analyze_full_reports_overlap_in_crash():
         assert any(n.startswith("신호 겹침") for n in a.notes)
     from stockscan.report import summary_row
     assert summary_row(a)["겹침"] == a.overlap.label
+
+
+def test_strong_bottom_signal_threshold_and_text():
+    assert T.is_strong(0.6) and T.is_strong(0.74) and not T.is_strong(0.58)
+    assert not T.is_strong(float("nan")) and not T.is_strong(None)
+    assert "82%" in T.STRONG_NOTE and "한국" in T.STRONG_NOTE
+    from stockscan.signals import GroupScore
+    from stockscan.report import bottom_text
+
+    class A:  # summary 에 필요한 최소 모양
+        scores = {"bottom": GroupScore(passed=6, total=8, score=0.64)}
+    assert bottom_text(A) == "6/8 · 64% 🔥강함"
+    A.scores = {"bottom": GroupScore(passed=5, total=8, score=0.53)}
+    assert bottom_text(A) == "5/8 · 53%"

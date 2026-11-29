@@ -41,6 +41,16 @@ HISTORY_SHORT, HISTORY_LONG = 21, 60  # 저점 점수 이력: 평소엔 21일, �
 RANK = {"downtrend": 0, "mixed": 0, "bottoming": 1, "bottom_confirmed": 1,
         "stage1": 2, "stage2": 3, "stage3": 4}
 
+STRONG_TH = 0.6  # 저점 신호 60% 이상 = 강한 저점 신호 (표시만, 판단 기준은 50% 그대로)
+# 10년 일별 백테스트 (2017-12 ~ 2026-11, 7종목): 저점 신호가 60%를 처음 넘은 날 매수
+STRONG_NOTE = ("강한 저점 신호 (60% 이상): 과거 22번 · 20일 뒤 오른 비율 82% · 60일 평균 +22.5% "
+               "(50% 기준은 76% · +12.3%). 단 한국 종목과 2022년 이후에는 60일 뒤 오른 비율이 40~55%로 약했음")
+
+
+def is_strong(score: float | None) -> bool:
+    return score is not None and score == score and score >= STRONG_TH
+
+
 OVERSOLD_DISP = 0.90  # 20일선 이격도 90 이하 = 과매도
 OVERLAP_DAYS = 10
 # 10년 일별 백테스트 (2017-12 ~ 2026-11, 7종목): 겹침이 새로 생긴 날 산 뒤 20거래일
@@ -281,6 +291,8 @@ def analyze_full(df: pd.DataFrame, ticker: str = "", bench: pd.Series | None = N
     code, text, notes, _ = finalize(days)[-1]
     a = raws[-1]
     ov = overlap_at(f, hist)
+    if is_strong(a.scores["bottom"].score):
+        notes = list(notes) + [STRONG_NOTE]
     if ov.note():
         notes = list(notes) + [ov.note()]
     ctx = dict(a.context)

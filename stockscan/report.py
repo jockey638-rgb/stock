@@ -18,6 +18,15 @@ def score_text(a: Analysis, group: str) -> str:
     return f"{s.passed}/{s.total}" if s.total else "-"
 
 
+def bottom_text(a: Analysis) -> str:
+    """요약 표 '저점' 칸: 켜진 개수 · 점수, 60% 이상이면 강함 표시."""
+    s = a.scores["bottom"]
+    if not s.total:
+        return "-"
+    pct = s.score * 100 if s.score == s.score else 0.0
+    return f"{s.passed}/{s.total} · {pct:.0f}%" + (" 🔥강함" if pct >= 60 else "")
+
+
 def to_text(a: Analysis) -> str:
     lines: list[str] = []
     bar = "═" * 64
@@ -52,7 +61,7 @@ def summary_row(a: Analysis) -> dict:
         "기준일": a.last_date.strftime("%Y-%m-%d"),
         "종가": a.last_close,
         "판단": a.verdict,
-        "저점": score_text(a, "bottom"),
+        "저점": bottom_text(a),
         "겹침": a.overlap.label if getattr(a, "overlap", None) is not None else "-",
         "1단계": score_text(a, "stage1"),
         "2단계": score_text(a, "stage2"),
