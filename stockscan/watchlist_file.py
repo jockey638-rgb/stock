@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 HEADER = """\
 # 내 종목 목록 - 한 줄에 한 종목: 코드(또는 티커) 이름
-# 순서대로 분석합니다. '#' 으로 시작하는 줄은 무시합니다. 최대 50개.
+# 순서대로 분석합니다. '#' 으로 시작하는 줄은 무시합니다. 개수 제한은 없습니다.
 # 6자리 코드만 써도 되고(코스피/코스닥 자동 판별), 이름만 써도 됩니다.
 """
 
@@ -95,7 +95,7 @@ def detect_commit(repo_dir: Path = ROOT) -> str | None:
     return None
 
 
-def parse_text(text: str, resolve=None, limit: int = 50,
+def parse_text(text: str, resolve=None, limit: int | None = None,
                fallback=None) -> tuple[list[dict], list[str]]:
     """텍스트 → ([{"t": 티커, "n": 이름}], 해석하지 못한 줄).
 
@@ -135,7 +135,7 @@ def parse_text(text: str, resolve=None, limit: int = 50,
         if item["t"] not in seen:
             seen.add(item["t"])
             items.append(item)
-    return items[:limit], unknown
+    return (items if limit is None else items[:limit]), unknown
 
 
 def format_text(items) -> str:

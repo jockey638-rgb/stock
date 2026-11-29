@@ -10,7 +10,7 @@ import pytest
 from stockscan import universe
 from stockscan import watchlist_file as wf
 from stockscan.__main__ import main
-from stockscan.data import YahooSource
+from stockscan.data import NaverSource, YahooSource
 from helpers import from_returns, uptrend
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
@@ -30,6 +30,7 @@ def fake_yahoo(monkeypatch, tmp_path):
         return [universe.Listing("000001.KS", "테스트전자", "코스피", "주식")], []
 
     monkeypatch.setattr(YahooSource, "history", history)
+    monkeypatch.setattr(NaverSource, "history", lambda self, symbol, period="3y": pd.DataFrame())
     monkeypatch.setattr(universe, "fetch_korean_listings", korean)
     monkeypatch.setattr(universe, "search_yahoo",
                         lambda q, limit=8: [universe.Listing("AAPL", "Apple Inc.", "NASDAQ", "주식")])
@@ -177,13 +178,14 @@ def test_bulk_add_by_names_with_undo(fake_yahoo):
     assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
 
 
-def test_bulk_add_respects_limit_of_50(fake_yahoo):
+def test_bulk_add_has_no_item_limit(fake_yahoo):
     at = click(_app(), "⭐ 내 종목 관리")
     codes = ", ".join(f"{i:06d}" for i in range(100001, 100061))  # 60개
     at.text_area(key="dlg_direct").set_value(codes).run()
     at = click(at, key="dlg-direct-add")
-    assert len(at.session_state["watch"]) == 50
-    assert any("넣지 못했습니다" in x.value and "13개" in x.value for x in at.warning)
+    assert len(at.session_state["watch"]) == 63  # 기존 3 + 60, 제한 없음
+    assert not any("넣지 못했습니다" in x.value for x in at.warning)
+    assert any("내 종목** · 63개" in m.value for m in at.markdown)
 
 
 def test_options_dialog_applies_and_reanalyzes(fake_yahoo):

@@ -26,7 +26,7 @@ from stockscan.backtest import summary_row as bt_summary_row
 from stockscan.backtest import to_markdown as bt_markdown
 from stockscan.chart import build_backtest_figure, build_figure, build_recent_bottom_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
-from stockscan.signals import GROUPS, Analysis, _price, bottom_history
+from stockscan.signals import GROUPS, MIN_BARS, Analysis, _price, bottom_history
 from stockscan.timing import analyze_full
 from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many, toss_url,
                                 resolve_one, search_local, search_yahoo)
@@ -35,11 +35,10 @@ st.set_page_config(page_title="저점·상승전환 스캐너", page_icon="📈"
 
 PERIODS = {"2y": "2년", "3y": "3년", "5y": "5년", "10y": "10년"}
 DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
-MAX_ITEMS = 50
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-29 · 신호 겹침·20일 이격도"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-29 · 종목 수 제한 없음·네이버 보조 시세"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -135,7 +134,7 @@ def load_watchlist() -> None:
         items, unknown = [{"t": t, "n": n} for t, n in DEFAULT_ITEMS], []
     else:
         items, unknown = wf.parse_text(
-            text, resolve=lambda s: _as_item(resolve_one(BUILTIN, s)), limit=MAX_ITEMS,
+            text, resolve=lambda s: _as_item(resolve_one(BUILTIN, s)),
             fallback=lambda s: _as_item(resolve_one(universe()[0], s)))
     ss.watch = [i["t"] for i in items]
     for i in items:
@@ -266,9 +265,6 @@ def short(text: str, n: int = 12) -> str:
 def _add(ticker: str, name: str) -> None:
     if ticker in ss.watch:
         return
-    if len(ss.watch) >= MAX_ITEMS:
-        ss.flash = f"내 종목은 최대 {MAX_ITEMS}개까지 저장됩니다."
-        return
     if name:
         ss.names[ticker] = name
     ss.watch = ss.watch + [ticker]
@@ -285,12 +281,10 @@ def _add_direct() -> None:
     listings, _ = universe()
     found, missing = resolve_many(listings, text)
     before = list(ss.watch)
-    w, added, dup, over = list(ss.watch), [], 0, []
+    w, added, dup = list(ss.watch), [], 0
     for it in found:
         if it.ticker in w:
             dup += 1
-        elif len(w) >= MAX_ITEMS:
-            over.append(it.name or it.ticker)
         else:
             w.append(it.ticker)
             if it.name:
@@ -300,7 +294,7 @@ def _add_direct() -> None:
         ss.watch = w
         ss.undo = (before, f"방금 추가한 {len(added)}개")
         _save(f"내 종목 추가: {', '.join(added[:5])}" + (f" 외 {len(added) - 5}개" if len(added) > 5 else ""))
-    ss.add_result = {"added": added, "dup": dup, "over": over, "missing": missing}
+    ss.add_result = {"added": added, "dup": dup, "missing": missing}
 
 
 def _remove(ticker: str) -> None:
@@ -389,9 +383,6 @@ def manage_dialog() -> None:
             st.success(f"{len(res['added'])}개 추가: " + ", ".join(res["added"]))
         if res["dup"]:
             st.caption(f"이미 있는 종목 {res['dup']}개는 건너뛰었습니다.")
-        if res["over"]:
-            st.warning(f"최대 {MAX_ITEMS}개라서 {len(res['over'])}개는 넣지 못했습니다: "
-                       + ", ".join(res["over"]))
         if res["missing"]:
             st.warning("찾지 못한 종목: " + ", ".join(res["missing"])
                        + " · 이름을 정확히 쓰거나 6자리 코드로 넣어 보세요.")
@@ -400,7 +391,7 @@ def manage_dialog() -> None:
     changed = ss.watch != ss.saved
     status = (" · <span style='color:#d28e05'>● 저장 안 됨</span>" if changed
               else " · <span style='opacity:.6'>✓ 저장됨</span>" if save_ok() else "")
-    st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}{status}", unsafe_allow_html=True)
+    st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}개{status}", unsafe_allow_html=True)
     if "undo" in ss:
         st.button(f"↩︎ {ss.undo[1]} 되돌리기", key="dlg-undo", on_click=_undo)
     if not ss.watch:
@@ -719,7 +710,7 @@ with st.sidebar:
         source = st.segmented_control("데이터", ["Yahoo Finance", "CSV 업로드"],
                                       default="Yahoo Finance", required=True)
     if source == "Yahoo Finance":
-        st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}/{MAX_ITEMS}")
+        st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}개")
         if ss.watch:
             names = [name_of(t) for t in ss.watch]
             more = f" 외 {len(names) - 12}개" if len(names) > 12 else ""
@@ -787,14 +778,23 @@ def analyze_jobs(jobs: list[tuple[str, str, pd.DataFrame]], period: str, bench_r
     """분석 (오늘 판단 + 저점 구간 추적 + 판단 2일 확인). 같은 시세·옵션이면 이전 결과를 재사용."""
     vix = load_close("^VIX", period) if use_market else None
     cache = _analysis_cache()
-    if len(cache) > 300:
+    if len(cache) > 1000:  # 종목 수 제한이 없어져 여유 있게
         cache.clear()
     results = []
-    for ticker, name, df in jobs:
+
+    def key_of(ticker: str, name: str, df: pd.DataFrame) -> tuple:
+        return (ticker, name, period, bench_raw or default_benchmark(ticker), use_market, len(df),
+                df.index[-1], float(df["Close"].iloc[-1]), None if vix is None else vix.index[-1])
+
+    todo = sum(1 for t, n, df in jobs if len(df) >= MIN_BARS and key_of(t, n, df) not in cache)
+    bar = st.progress(0.0, text="분석 중...") if todo >= 8 else None
+    for k, (ticker, name, df) in enumerate(jobs):
+        if bar is not None:
+            bar.progress(k / len(jobs), text=f"분석 중... {k + 1}/{len(jobs)} · {name or ticker}"
+                                             " (같은 날 다시 열면 바로 나옵니다)")
         bench_t = bench_raw or default_benchmark(ticker)
         bench = load_close(bench_t, period) if use_market and bench_t != ticker.upper() else None
-        key = (ticker, name, period, bench_t, use_market, len(df), df.index[-1],
-               float(df["Close"].iloc[-1]), None if vix is None else vix.index[-1])
+        key = key_of(ticker, name, df)
         if key in cache:
             results.append(cache[key])
             continue
@@ -803,7 +803,13 @@ def analyze_jobs(jobs: list[tuple[str, str, pd.DataFrame]], period: str, bench_r
             cache[key] = a
             results.append(a)
         except ValueError as e:
-            st.error(f"{name or ticker}: {e}")
+            if len(df) < MIN_BARS:  # 새로 상장한 종목
+                st.info(f"{name or ticker}: 상장 후 {len(df)}거래일이라 아직 분석할 수 없습니다 "
+                        f"({MIN_BARS}거래일부터 분석)")
+            else:
+                st.error(f"{name or ticker}: {e}")
+    if bar is not None:
+        bar.empty()
     return results
 
 if source == "CSV 업로드":

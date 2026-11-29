@@ -16,6 +16,10 @@ import pandas as pd
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 
 _KR_CODE = re.compile(r"^\d{6}$")
+# 국내 종목코드: 6자리 숫자, 또는 2024년 이후 새 ETF 처럼 영문이 섞인 6자리 (예: 0148J0)
+_KR_ANY = re.compile(r"^\d[0-9A-Z]{5}$")
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 
 # CSV 열 이름 매핑 (HTS 내보내기 파일의 한글 열 이름 포함)
 _COLUMN_ALIASES = {
@@ -50,7 +54,7 @@ def symbol_candidates(symbol: str) -> list[str]:
     s = symbol.strip().upper()
     if not s:
         return []
-    if _KR_CODE.match(s):
+    if _KR_ANY.match(s):
         return [f"{s}.KS", f"{s}.KQ"]
     base, _, suffix = s.rpartition(".")
     if suffix in ("KS", "KQ") and base:
@@ -120,15 +124,65 @@ class YahooSource:
         return clean_ohlcv(raw)
 
 
-def fetch(symbol: str, source: DataSource, period: str = "3y") -> tuple[str, pd.DataFrame]:
-    """입력한 종목을 찾아 (실제 티커, 일봉) 을 돌려준다."""
+class NaverSource:
+    """네이버 금융 일봉 차트 (국내 종목·ETF 전용, 키 불필요).
+
+    Yahoo 에 없는 국내 종목(특히 영문이 섞인 새 ETF 코드, 예: 0148J0)의 보조 출처.
+    가격은 배당을 반영하지 않은 실제 체결가다 (Yahoo 는 수정주가).
+    """
+
+    name = "네이버 금융"
+    URL = "https://fchart.stock.naver.com/sise.nhn"
+    DAYS = {"1y": 260, "2y": 520, "3y": 780, "5y": 1300, "10y": 2600, "max": 10000}
+    _ROW = re.compile(r'data="(\d{8})\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^"]*)"')
+
+    def __init__(self, session=None, timeout: float = 8.0):
+        self._session = session
+        self._timeout = timeout
+
+    def history(self, symbol: str, period: str = "3y") -> pd.DataFrame:
+        code = symbol.strip().upper().split(".")[0]
+        if not _KR_ANY.match(code):
+            return pd.DataFrame(columns=OHLCV)
+        import requests
+
+        http = self._session or requests
+        params = {"symbol": code, "timeframe": "day", "count": self.DAYS.get(period, 780),
+                  "requestType": 0}
+        try:
+            r = http.get(self.URL, params=params, headers={"User-Agent": _UA}, timeout=self._timeout)
+        except Exception as e:
+            raise DataError(f"{code}: 네이버 금융 연결 실패 ({type(e).__name__})") from e
+        if r.status_code != 200:
+            raise DataError(f"{code}: 네이버 금융 요청 실패 (HTTP {r.status_code})")
+        rows = self._ROW.findall(r.content.decode("euc-kr", errors="replace"))
+        if not rows:
+            return pd.DataFrame(columns=OHLCV)
+        df = pd.DataFrame(rows, columns=["Date", *OHLCV])
+        df.index = pd.to_datetime(df.pop("Date"), format="%Y%m%d")
+        return clean_ohlcv(df)
+
+
+def fetch(symbol: str, source: DataSource, period: str = "3y",
+          fallback: DataSource | None = None) -> tuple[str, pd.DataFrame]:
+    """입력한 종목을 찾아 (실제 티커, 일봉) 을 돌려준다.
+
+    국내 종목코드는 source(Yahoo)에 없으면 네이버 금융(fallback)에서 가져온다.
+    영문이 섞인 새 코드(예: 0148J0)는 Yahoo 에 없으므로 네이버를 먼저 시도한다.
+    """
     candidates = symbol_candidates(symbol)
     if not candidates:
         raise DataError("종목을 입력해 주세요.")
+    korean = candidates[0].endswith((".KS", ".KQ"))
+    fb = fallback if fallback is not None else (NaverSource() if korean else None)
+    order: list[tuple[DataSource, str]] = [(source, c) for c in candidates]
+    if fb is not None and korean:
+        order = ([(fb, candidates[0])] + order if not candidates[0][:6].isdigit()
+                 else order + [(fb, candidates[0])])
     errors: list[str] = []
-    for cand in candidates:
+    for src, cand in order:
         try:
-            df = source.history(cand, period=period)
+            df = src.history(cand, period=period)
         except DataError as e:
             errors.append(str(e))
             continue

@@ -1,5 +1,5 @@
 # 내 종목 목록 - 한 줄에 한 종목: 코드(또는 티커) 이름
-# 순서대로 분석합니다. '#' 으로 시작하는 줄은 무시합니다. 최대 50개.
+# 순서대로 분석합니다. '#' 으로 시작하는 줄은 무시합니다. 개수 제한은 없습니다.
 # 6자리 코드만 써도 되고(코스피/코스닥 자동 판별), 이름만 써도 됩니다.
 
 005930.KS 삼성전자
@@ -20,3 +20,31 @@ SPY       SPDR S&P 500 ETF
 SOXX      iShares Semiconductor ETF
 QQQ       Invesco QQQ (나스닥 100)
 SOXL      Direxion 반도체 3배 ETF
+0148J0.KS TIGER 코리아휴머노이드로봇산업
+0209D0.KS KODEX 전고체배터리ESS TOP2플러스
+0183J0.KS TIGER 미국우주테크
+278530.KS KODEX 200TR
+411060.KS ACE KRX금현물
+455850.KS SOL AI반도체소부장
+453870.KS TIGER 인도니프티50
+475050.KS ACE KPOP포커스
+0246X0.KS SOL 글로벌DRAM반도체플러스
+472150.KS TIGER 배당커버드콜액티브
+381180.KS TIGER 미국필라델피아반도체나스닥
+047040.KS 대우건설
+080220.KQ 제주반도체
+463050.KS TIME K바이오액티브
+0053L0.KS TIGER 차이나휴머노이드로봇
+0162Z0.KS RISE 삼성전자SK하이닉스채권혼합50
+0117V0.KS TIGER 코리아AI전력기기TOP3플러스
+445290.KS KODEX 로봇액티브
+229200.KS KODEX 코스닥150
+463250.KS TIGER K방산&우주
+466920.KS SOL 조선TOP3플러스
+0098F0.KS KODEX 원자력SMR
+469060.KS RISE 미국반도체NYSE
+379800.KS KODEX 미국S&P500
+0173Y0.KS KODEX 미국AI광통신네트워크
+426030.KS TIME 미국나스닥100액티브
+379810.KS KODEX 미국나스닥100
+0008T0.KS SOL 화장품TOP3플러스

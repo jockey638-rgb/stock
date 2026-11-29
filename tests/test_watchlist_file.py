@@ -64,6 +64,7 @@ def test_parse_limit_and_unknown_without_resolver():
     text = "\n".join(f"T{i}" for i in range(60))
     items, _ = wf.parse_text(text, limit=50)
     assert len(items) == 50
+    assert len(wf.parse_text(text)[0]) == 60  # 기본은 개수 제한 없음
     assert wf.parse_text("리노공업")[1] == ["리노공업"]  # resolver 없으면 이름은 못 찾음
 
 

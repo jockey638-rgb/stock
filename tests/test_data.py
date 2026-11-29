@@ -91,3 +91,71 @@ def test_load_csv_adjusted_close():
 def test_load_csv_without_date_column():
     with pytest.raises(DataError, match="날짜"):
         load_csv(io.StringIO("a,b\n1,2\n"))
+
+
+
+# ───────── 네이버 보조 시세 (Yahoo 에 없는 국내 종목) ─────────
+
+NAVER_XML = """<?xml version="1.0" encoding="EUC-KR" ?>
+<protocol><chartdata symbol="0148J0" name="TIGER" count="3" timeframe="day" precision="0" origintime="20260106">
+<item data="20261125|8100|8400|8000|8295|1000" />
+<item data="20261126|8300|8600|8250|8550|2000" />
+<item data="20261127|8550|9200|8500|9170|3000" />
+</chartdata></protocol>"""
+
+
+class FakeNaver:
+    def __init__(self, text=NAVER_XML, status=200):
+        self.text, self.status, self.calls = text, status, []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append(params)
+
+        class R:
+            status_code = self.status
+            content = self.text.encode("euc-kr")
+        return R()
+
+
+def test_naver_source_parses_daily_chart():
+    from stockscan.data import NaverSource
+    fake = FakeNaver()
+    df = NaverSource(session=fake).history("0148J0.KS", period="3y")
+    assert list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]
+    assert len(df) == 3 and df.index[-1] == pd.Timestamp("2026-11-27") and df["Close"].iloc[-1] == 9170
+    assert fake.calls[0]["symbol"] == "0148J0" and fake.calls[0]["count"] == 780
+    assert NaverSource(session=fake).history("SPY").empty  # 국내 코드가 아니면 조회 안 함
+
+
+def test_naver_source_errors():
+    from stockscan.data import DataError, NaverSource
+    with pytest.raises(DataError, match="HTTP 500"):
+        NaverSource(session=FakeNaver(status=500)).history("005930.KS")
+    assert NaverSource(session=FakeNaver(text="<protocol/>")).history("005930.KS").empty
+
+
+def test_alphanumeric_korean_codes_are_candidates():
+    assert symbol_candidates("0148j0") == ["0148J0.KS", "0148J0.KQ"]
+
+
+class Empty:
+    name = "empty"
+
+    def __init__(self):
+        self.calls = []
+
+    def history(self, symbol, period="3y"):
+        self.calls.append(symbol)
+        return pd.DataFrame()
+
+
+def test_fetch_falls_back_to_naver_for_korean_codes():
+    from stockscan.data import NaverSource
+    yahoo = Empty()
+    t, df = fetch("0148J0", yahoo, fallback=NaverSource(session=FakeNaver()))
+    assert t == "0148J0.KS" and len(df) == 3 and yahoo.calls == []  # 영문 섞인 새 코드는 네이버 먼저
+    yahoo = Empty()
+    t, df = fetch("005930", yahoo, fallback=NaverSource(session=FakeNaver()))
+    assert t == "005930.KS" and yahoo.calls == ["005930.KS", "005930.KQ"]  # 숫자 코드는 Yahoo 먼저
+    with pytest.raises(DataError):
+        fetch("SPY", Empty(), fallback=NaverSource(session=FakeNaver()))  # 해외는 보조 출처 안 씀
