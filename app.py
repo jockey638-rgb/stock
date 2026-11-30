@@ -38,7 +38,7 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-29 · 백테스트 기본 날짜 6개"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-30 · 20·60일선 탈환 표시"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -592,12 +592,15 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
     summary["토스"] = [toss_url(a.ticker) if links else None for a in results]
     st.dataframe(summary, hide_index=True, width="stretch", key="summary_table",
                  on_select=_pick_from_table, selection_mode="single-row",
-                 column_order=("이름", "판단", "저점", "겹침", "1단계", "2단계", "3단계", "종가",
+                 column_order=("이름", "판단", "저점", "겹침", "이평선", "1단계", "2단계", "3단계", "종가",
                                "와인스타인", "기준일", "종목", "토스"),
                  column_config={"종가": st.column_config.NumberColumn(format="accounting"),
                                 "저점": st.column_config.TextColumn(
                                     "저점", help="저점 신호: 켜진 항목 수 · 가중 점수. 50% 이상 = 저점 구간 후보, "
                                     "60% 이상 = 🔥강한 저점 신호"),
+                                "이평선": st.column_config.TextColumn(
+                                    "20·60일선", help="종가와 20·60일 이동평균선. 탈환 = 최근 10거래일 안에 "
+                                    "아래에서 위로 올라섬, 이탈 = 위에서 아래로 내려감 (괄호는 몇 거래일째)"),
                                 "겹침": st.column_config.TextColumn(
                                     "신호 겹침", help="심리(VIX 30↑)·차트(RSI 다이버전스·쌍바닥)·과매도(20일선 "
                                     "이격도 90↓) 중 최근 10일 안에 2개 이상 겹치면 표시"),

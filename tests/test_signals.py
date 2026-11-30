@@ -137,3 +137,35 @@ def test_reports_render():
     assert data[0]["ticker"] == "UP"
     assert {c["group"] for c in data[0]["checks"]} == {"bottom", "stage1", "stage2", "stage3"}
     assert all(c["passed"] in (True, False, None) for c in data[0]["checks"])
+
+
+# ───────── 20·60일선 탈환 · 이탈 ─────────
+
+def test_ma_status_reclaim_and_states():
+    from stockscan.signals import build_frame, ma_status
+    # 오래 하락(20일선 아래) → 최근 3일 급반등으로 20일선 위
+    rets = np.r_[np.full(150, 0.001), np.full(40, -0.006), np.full(3, 0.03)]
+    f = build_frame(from_returns(rets, seed=0))
+    s = ma_status(f, 20)
+    assert s.state == "탈환" and 1 <= s.days <= 3 and s.gap > 0
+    assert s.cross_date == f.index[-s.days]
+    assert s.short == f"20일선 탈환({s.days}일)" and "올라섬" in s.text and "탈환" in s.text
+    # 계속 하락 → 아래
+    down = build_frame(from_returns(np.r_[np.full(150, 0.001), np.full(60, -0.006)], seed=0))
+    d = ma_status(down, 20)
+    assert d.state == "아래" and d.gap < 0 and d.rising is False and d.short == "20일선 아래"
+    # 오래 상승 → 위
+    up = build_frame(from_returns(np.full(200, 0.004), seed=0))
+    u = ma_status(up, 60)
+    assert u.state == "위" and u.rising is True
+    # 최근 위에서 아래로 → 이탈
+    dn = build_frame(from_returns(np.r_[np.full(150, 0.003), np.full(4, -0.03)], seed=0))
+    assert ma_status(dn, 20).state == "이탈"
+
+
+def test_analyze_has_ma_context_and_summary():
+    from stockscan.report import summary_row
+    a = analyze(uptrend())
+    assert set(a.ma) == {20, 60}
+    assert "20일선" in a.context and "60일선" in a.context
+    assert summary_row(a)["이평선"].startswith("20일선 ")

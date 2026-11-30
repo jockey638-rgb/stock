@@ -39,6 +39,64 @@ class Check:
     weight: float = 1.0
 
 
+@dataclass(frozen=True)
+class MAStatus:
+    """종가와 이동평균선의 관계 (그날까지의 데이터로)."""
+    n: int  # 20, 60 ...
+    value: float  # 이평선 값
+    gap: float  # 종가 / 이평선 - 1
+    state: str  # 탈환 · 위 · 이탈 · 아래
+    days: int  # 탈환·이탈 후 몇 거래일째 (그날 = 1)
+    cross_date: pd.Timestamp | None  # 마지막으로 위↔아래가 바뀐 날
+    rising: bool | None  # 이평선이 5거래일 전보다 높은가
+
+    @property
+    def short(self) -> str:
+        """요약 표용 (예: '20일선 탈환(3일)')."""
+        tail = f"({self.days}일)" if self.state in ("탈환", "이탈") else ""
+        return f"{self.n}일선 {self.state}{tail}"
+
+    @property
+    def text(self) -> str:
+        """상세 화면용."""
+        where = f"종가가 {abs(self.gap) * 100:.1f}% {'위' if self.gap >= 0 else '아래'}"
+        cross = ""
+        if self.cross_date is not None:
+            verb = "올라섬" if self.gap >= 0 else "내려감"
+            cross = f" · {self.cross_date:%m-%d} {verb}"
+            if self.state in ("탈환", "이탈"):
+                cross += f" ({self.state} {self.days}일째)"
+        slope = "" if self.rising is None else f" · {self.n}일선 {'상승' if self.rising else '하락'} 중"
+        return f"{_price(self.value)} · {where}{cross}{slope}"
+
+
+MA_RECENT = 10  # 이 거래일 안에 위↔아래가 바뀌었으면 '탈환'·'이탈'
+
+
+def ma_status(f: pd.DataFrame, n: int, recent: int = MA_RECENT) -> MAStatus | None:
+    """종가와 n일 이동평균선: 위·아래, 최근 탈환·이탈 여부."""
+    col = f"sma{n}"
+    ma = f[col] if col in f else ind.sma(f["Close"], n)
+    close = f["Close"]
+    valid = ma.notna()
+    if not valid.any() or not _valid(_last(ma)):
+        return None
+    above = (close > ma)[valid].to_numpy()
+    idx = close[valid].index
+    now = bool(above[-1])
+    k = len(above) - 1
+    while k > 0 and above[k - 1] == now:
+        k -= 1
+    cross = idx[k] if k > 0 else None  # k: 지금 상태가 시작된 날
+    days = len(above) - k
+    recent_cross = cross is not None and days <= recent
+    state = ("탈환" if recent_cross else "위") if now else ("이탈" if recent_cross else "아래")
+    m_now, m_ago = _last(ma), _ago(ma, 5)
+    rising = (m_now > m_ago) if _valid(m_now, m_ago) else None
+    return MAStatus(n=n, value=float(m_now), gap=float(_last(close) / m_now - 1), state=state,
+                    days=int(days), cross_date=cross, rising=rising)
+
+
 @dataclass
 class GroupScore:
     passed: int
@@ -67,6 +125,7 @@ class Analysis:
     raw_verdict: str = ""
     watch: object | None = field(default=None, repr=False)
     overlap: object | None = field(default=None, repr=False)  # timing.Overlap (신호 겹침)
+    ma: dict = field(default_factory=dict, repr=False)  # {20: MAStatus, 60: MAStatus}
 
     def group_checks(self, group: str) -> list[Check]:
         return [c for c in self.checks if c.group == group]
@@ -634,6 +693,9 @@ def analyze_frame(f: pd.DataFrame, df: pd.DataFrame, ticker: str = "", bench: pd
     ctx: dict[str, str] = {}
     hi, lo = _last(f["high252"]), _last(f["low252"])
     ctx["52주 범위"] = f"고점 {_price(hi)} ({_pct(close / hi - 1)}) · 저점 {_price(lo)} ({_pct(close / lo - 1)})"
+    ma = {n: s for n in (20, 60) if (s := ma_status(f, n)) is not None}
+    for n, s in ma.items():
+        ctx[f"{n}일선"] = s.text
     if bench is not None and len(bench.dropna()) > 220:
         bc = bench.dropna()
         b200 = ind.sma(bc, 200)
@@ -664,5 +726,5 @@ def analyze_frame(f: pd.DataFrame, df: pd.DataFrame, ticker: str = "", bench: pd
     return Analysis(
         ticker=ticker, last_date=f.index[-1], last_close=close, checks=checks, scores=scores,
         verdict_code=code, verdict=text, notes=notes, weinstein=(wstage[0], wstage[1]),
-        context=ctx, invalidation=invalidation, frame=f, swings=swings, name=name,
+        context=ctx, invalidation=invalidation, frame=f, swings=swings, name=name, ma=ma,
     )
