@@ -18,6 +18,7 @@ import pandas as pd
 import streamlit as st
 
 from stockscan import report
+from stockscan import holdings_store as hs
 from stockscan import watchlist_file as wf
 from stockscan.backtest import CRITERIA as BT_CRITERIA
 from stockscan.backtest import MARK as BT_MARK
@@ -38,7 +39,7 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-30 · 20·60일선 탈환 표시"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-30 · 요약 표 매입가·수익(비공개)"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -145,9 +146,14 @@ def load_watchlist() -> None:
     ss.unknown_lines = unknown
 
 
+def unsaved() -> bool:
+    """내 종목 목록에 저장 안 된 변경이 있나."""
+    return ss.watch != ss.get("saved", [])
+
+
 def _save(what: str = "내 종목 업데이트") -> None:
     """바뀐 것이 있으면 watchlist.txt 를 GitHub 에 바로 커밋 (추가·삭제·순서 변경 때마다)."""
-    if ss.watch == ss.saved:
+    if not unsaved():
         ss.pop("save_error", None)
         return
     store = repo_file()
@@ -164,6 +170,63 @@ def _save(what: str = "내 종목 업데이트") -> None:
         ss.just_saved = True
     except wf.StoreError as e:
         ss.save_error = str(e)
+
+
+# ───────────── 보유 정보 (비공개 Gist, 비밀번호를 넣어야 보임) ─────────────
+
+def holdings_enabled() -> bool:
+    """보유 정보는 GITHUB_TOKEN(gist 권한)과 APP_PASSWORD 가 모두 있어야 쓴다 (공개 앱이라 비밀번호 필수)."""
+    return bool(_secret("GITHUB_TOKEN") and _secret("APP_PASSWORD"))
+
+
+def holdings_visible() -> bool:
+    return holdings_enabled() and ss.get("unlocked", False)
+
+
+def holdings_store() -> hs.GistHoldings | None:
+    if not holdings_enabled():
+        return None
+    if "holdings_store" not in ss:  # Gist id 를 세션 동안 기억
+        ss.holdings_store = hs.GistHoldings(_secret("GITHUB_TOKEN"))
+    return ss.holdings_store
+
+
+def _load_holdings() -> None:
+    store = holdings_store()
+    if store is None:
+        return
+    try:
+        ss.holdings = store.read()
+        ss.pop("holdings_error", None)
+    except hs.HoldingsError as e:
+        ss.holdings = {}
+        ss.holdings_error = str(e)
+
+
+def _save_holdings(what: str) -> None:
+    store = holdings_store()
+    if store is None or not holdings_visible():
+        return
+    try:
+        store.write(ss.get("holdings", {}))
+        ss.pop("holdings_error", None)
+        ss.holdings_saved = what
+    except hs.HoldingsError as e:
+        ss.holdings_error = str(e)
+
+
+def _unlock(pw: str) -> bool:
+    if hmac.compare_digest(pw.encode(), _secret("APP_PASSWORD").encode()):
+        ss.unlocked = True
+        _load_holdings()
+        return True
+    return False
+
+
+def _lock() -> None:
+    ss.unlocked = False
+    for k in ("holdings", "holdings_error", "holdings_store"):
+        ss.pop(k, None)
 
 
 def can_edit() -> bool:
@@ -313,6 +376,25 @@ def _move(ticker: str, step: int) -> None:
         _save("내 종목 순서 변경")
 
 
+def _edit_holdings(key: str, order: list[str]) -> None:
+    """보유 정보 표에서 고친 수량·매입가를 반영하고 비공개 Gist 에 저장."""
+    edits = (ss.get(key) or {}).get("edited_rows", {})
+    ss.holdings, changed = hs.apply_edits(ss.get("holdings", {}), order, edits)
+    if changed:
+        _save_holdings("보유 정보 저장: " + ", ".join(name_of(t) for t in changed))
+
+
+def _bulk_holdings() -> None:
+    """'종목 수량 매입가' 여러 줄을 한 번에 반영."""
+    text = str(ss.get("dlg_hold_bulk", ""))
+    ss.dlg_hold_bulk = ""
+    found, unknown = hs.parse_bulk(text, ss.watch, ss.names)
+    if found:
+        ss.holdings = {**ss.get("holdings", {}), **found}
+        _save_holdings(f"보유 정보 {len(found)}종목 저장")
+    ss.hold_bulk_result = (len(found), unknown)
+
+
 def _undo() -> None:
     if "undo" in ss:
         ss.watch = ss.pop("undo")[0]
@@ -342,8 +424,7 @@ def manage_dialog() -> None:
         st.write("내 종목을 바꾸려면 비밀번호를 입력하세요.")
         pw = st.text_input("비밀번호", type="password", key="dlg_pw")
         if st.button("확인", type="primary"):
-            if hmac.compare_digest(pw.encode(), _secret("APP_PASSWORD").encode()):
-                ss.unlocked = True
+            if _unlock(pw):
                 st.rerun()
             st.error("비밀번호가 맞지 않습니다.")
         return
@@ -351,7 +432,7 @@ def manage_dialog() -> None:
     icon, text = storage_status()
     if icon == "⚠️":
         st.error(f"{text}\n\n새로고침하면 바꾼 내용이 사라집니다. README 의 'GitHub 토큰' 설정을 확인하세요.")
-        if ss.watch != ss.saved and repo_file() is not None:
+        if unsaved() and repo_file() is not None:
             st.button("다시 저장", key="dlg-retry", on_click=_save)
     else:
         st.caption(f"{icon} {text}")
@@ -388,7 +469,7 @@ def manage_dialog() -> None:
                        + " · 이름을 정확히 쓰거나 6자리 코드로 넣어 보세요.")
 
     st.divider()
-    changed = ss.watch != ss.saved
+    changed = unsaved()
     status = (" · <span style='color:#d28e05'>● 저장 안 됨</span>" if changed
               else " · <span style='opacity:.6'>✓ 저장됨</span>" if save_ok() else "")
     st.markdown(f"**⭐ 내 종목** · {len(ss.watch)}개{status}", unsafe_allow_html=True)
@@ -407,11 +488,55 @@ def manage_dialog() -> None:
             st.button("↓", key=f"dn-{t}", on_click=_move, args=(t, 1), disabled=i == last,
                       help="아래로")
             st.button("삭제", key=f"del-{t}", on_click=_remove, args=(t,))
+    if ss.watch and holdings_visible():
+        st.divider()
+        st.markdown("**💰 보유 정보** <span style='opacity:.6;font-size:.9em'>비공개 Gist 에 저장 · 비밀번호를 "
+                    "넣어야 보임 · 비우면 보유 안 함</span>", unsafe_allow_html=True)
+        if ss.get("holdings_error"):
+            st.error(f"보유 정보 저장소: {ss.holdings_error}")
+        hold = ss.get("holdings", {})
+        table = pd.DataFrame({"종목": [name_of(t) for t in ss.watch],
+                              "수량": [hold.get(t, {}).get("q") for t in ss.watch],
+                              "매입가": [hold.get(t, {}).get("p") for t in ss.watch]})
+        # 목록·보유 정보가 바뀌면 표를 새로 그림 (예전 수정 내용이 다른 줄에 남지 않게)
+        sig = hash((tuple(ss.watch), tuple(sorted((t, tuple(sorted(h.items()))) for t, h in hold.items()))))
+        key = f"dlg_hold_{sig & 0xFFFFFFFF:x}"
+        st.data_editor(table, key=key, hide_index=True, width="stretch", num_rows="fixed",
+                       on_change=_edit_holdings, args=(key, list(ss.watch)),
+                       column_config={"종목": st.column_config.TextColumn("종목", disabled=True),
+                                      "수량": st.column_config.NumberColumn("수량", min_value=0, step=1,
+                                                                           format="localized"),
+                                      "매입가": st.column_config.NumberColumn("매입가(평단)", min_value=0,
+                                                                            format="localized")})
+        st.text_area("여러 종목 한 번에 (한 줄에 '종목코드 수량 매입가')", key="dlg_hold_bulk", height=90,
+                     placeholder="005930 10 70000\n069500 5 35000")
+        st.button("보유 정보 넣기", key="dlg-hold-bulk", on_click=_bulk_holdings, width="stretch")
+        res = ss.pop("hold_bulk_result", None)
+        if res:
+            n, unknown = res
+            if n:
+                st.success(f"{n}종목의 보유 정보를 저장했습니다.")
+            if unknown:
+                st.warning("내 종목에서 찾지 못한 줄: " + " / ".join(unknown))
+    elif ss.watch and _secret("GITHUB_TOKEN") and not _secret("APP_PASSWORD"):
+        st.caption("💰 보유 정보(매입가·수익)를 쓰려면 Streamlit Secrets 에 APP_PASSWORD 를 설정하세요. "
+                   "공개 앱이라 비밀번호가 있어야 보여 줍니다.")
     st.caption("바꿀 때마다 GitHub 의 watchlist.txt 에 바로 저장됩니다. "
                "새로고침하거나 다른 기기에서 열어도 같은 목록이 나옵니다.")
     if st.button("완료", key="dlg-done", type="primary", width="stretch"):
         _close_dialog()
         st.rerun()  # 팝업을 닫고 화면 전체를 새로 그림
+
+
+@st.dialog("🔒 보유 정보 보기", on_dismiss=_close_dialog)
+def unlock_dialog() -> None:
+    st.write("매입가·수익은 비밀번호를 넣어야 보입니다. (이 브라우저 창을 닫거나 새로고침하면 다시 잠김)")
+    pw = st.text_input("비밀번호", type="password", key="unlock_pw")
+    if st.button("확인", type="primary", key="unlock-ok"):
+        if _unlock(pw):
+            ss.dialog = None
+            st.rerun()
+        st.error("비밀번호가 맞지 않습니다.")
 
 
 @st.dialog("⚙️ 분석 옵션", on_dismiss=_close_dialog)
@@ -450,6 +575,10 @@ def render_detail(a: Analysis, links: bool = True) -> None:
     with head_l:
         st.subheader(a.title, anchor=False)
         st.caption(f"기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}")
+        buy, gain = profit(a) if links and holdings_visible() else (None, "-")
+        if buy:
+            q = ss.get("holdings", {}).get(a.ticker, {}).get("q")
+            st.caption(f"💰 보유 {'' if not q else f'{q:,.0f}주 · '}매입가 {_price(buy)} · 수익 {gain}")
     with head_r:
         st.badge(a.verdict, color=color, icon=icon)
         b = a.scores["bottom"].score
@@ -579,6 +708,37 @@ def render_recent_bottom(results: list[Analysis], opts: dict) -> None:
                          column_order=["이름", "변화", *cols], key="recent_bottom_table")
 
 
+def _ma_cell(a: Analysis, n: int) -> str:
+    m = getattr(a, "ma", {}).get(n)
+    if m is None:
+        return "-"
+    tail = f"({m.days}일)" if m.state in ("탈환", "이탈") else ""
+    return f"{m.state}{tail} {m.gap * 100:+.1f}%"
+
+
+def profit(a: Analysis) -> tuple[float | None, str]:
+    """(매입가, 수익 문구). 보유 정보가 없으면 (None, '-')."""
+    h = ss.get("holdings", {}).get(a.ticker, {})
+    p, q = h.get("p"), h.get("q")
+    if not p:
+        return None, "-"
+    pct = a.last_close / p - 1
+    text = f"{pct * 100:+.2f}%"
+    if q:
+        text += f" ({(a.last_close - p) * q:+,.0f})"
+    return p, text
+
+
+def summary_row(a: Analysis, links: bool = True) -> dict:
+    """요약 표 한 줄: 이름, 저점, 20·60일선, 1~3단계, 매입가, 현재가, 수익."""
+    buy, gain = profit(a) if links and holdings_visible() else (None, "-")
+    return {"이름": a.name or a.ticker, "저점": report.bottom_text(a),
+            "20일선": _ma_cell(a, 20), "60일선": _ma_cell(a, 60),
+            "1단계": report.score_text(a, "stage1"), "2단계": report.score_text(a, "stage2"),
+            "3단계": report.score_text(a, "stage3"), "매입가": _price(buy) if buy else "-",
+            "현재가": a.last_close, "수익": gain}
+
+
 def render_results(results: list[Analysis], opts: dict, links: bool = True) -> None:
     """links: 토스증권 링크 표시 (CSV 업로드는 티커가 아니라 표시 이름이라 끔)."""
     if len(results) == 1:
@@ -586,27 +746,33 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
         render_detail(results[0], links=links)
         return
     st.markdown(f"#### 요약 · {len(results)}종목")
-    st.caption("행을 누르면 아래에 그 종목의 상세 분석이 나옵니다. 열 이름을 누르면 정렬됩니다.")
+    st.caption("행을 누르면 아래에 그 종목의 상세 분석이 나옵니다. 열 이름을 누르면 정렬됩니다."
+               + (" 매입가·수익은 사이드바 **🔒 매입가·수익 보기**에서 비밀번호를 넣으면 나옵니다."
+                  if holdings_enabled() and not holdings_visible() else ""))
     ss.result_tickers = [a.ticker for a in results]
-    summary = pd.DataFrame([report.summary_row(a) for a in results])
-    summary["토스"] = [toss_url(a.ticker) if links else None for a in results]
+    summary = pd.DataFrame([summary_row(a, links) for a in results])
     st.dataframe(summary, hide_index=True, width="stretch", key="summary_table",
                  on_select=_pick_from_table, selection_mode="single-row",
-                 column_order=("이름", "판단", "저점", "겹침", "이평선", "1단계", "2단계", "3단계", "종가",
-                               "와인스타인", "기준일", "종목", "토스"),
-                 column_config={"종가": st.column_config.NumberColumn(format="accounting"),
-                                "저점": st.column_config.TextColumn(
-                                    "저점", help="저점 신호: 켜진 항목 수 · 가중 점수. 50% 이상 = 저점 구간 후보, "
-                                    "60% 이상 = 🔥강한 저점 신호"),
-                                "이평선": st.column_config.TextColumn(
-                                    "20·60일선", help="종가와 20·60일 이동평균선. 탈환 = 최근 10거래일 안에 "
-                                    "아래에서 위로 올라섬, 이탈 = 위에서 아래로 내려감 (괄호는 몇 거래일째)"),
-                                "겹침": st.column_config.TextColumn(
-                                    "신호 겹침", help="심리(VIX 30↑)·차트(RSI 다이버전스·쌍바닥)·과매도(20일선 "
-                                    "이격도 90↓) 중 최근 10일 안에 2개 이상 겹치면 표시"),
-                                "토스": st.column_config.LinkColumn(
-                                    "토스증권", display_text="열기 ↗", width="small",
-                                    help="토스증권 상세 화면을 새 탭으로 엽니다")})
+                 column_order=("이름", "저점", "20일선", "60일선", "1단계", "2단계", "3단계",
+                               *(("매입가", "현재가", "수익") if holdings_visible() else ("현재가",))),
+                 column_config={
+                     "저점": st.column_config.TextColumn(
+                         "저점", help="저점 신호: 켜진 항목 수 · 가중 점수. 50% 이상 = 저점 구간 후보, "
+                         "60% 이상 = 🔥강한 저점 신호"),
+                     "20일선": st.column_config.TextColumn(
+                         "20일선", help="종가와 20일 이동평균선. 탈환 = 최근 10거래일 안에 아래에서 위로 올라섬, "
+                         "이탈 = 위에서 아래로 내려감 (괄호는 몇 거래일째), % = 종가와 이평선 차이"),
+                     "60일선": st.column_config.TextColumn("60일선", help="종가와 60일 이동평균선 (20일선과 같은 방식)"),
+                     "1단계": st.column_config.TextColumn("1단계", help="상승 전환 1단계 · 초기: 켜진 항목 수"),
+                     "2단계": st.column_config.TextColumn("2단계", help="상승 전환 2단계 · 확인: 켜진 항목 수"),
+                     "3단계": st.column_config.TextColumn("3단계", help="상승 추세 3단계 · 확정: 켜진 항목 수"),
+                     "매입가": st.column_config.TextColumn(
+                         "매입가", help="'⭐ 내 종목 관리 → 💰 보유 정보'에서 입력 (비공개 Gist 에 저장)"),
+                     "현재가": st.column_config.NumberColumn("현재가", format="localized",
+                                                          help="마지막 종가 (Yahoo·네이버, 15~20분 지연 가능)"),
+                     "수익": st.column_config.TextColumn(
+                         "수익", help="매입가 대비 수익률 (수량을 넣으면 평가손익 금액도)"),
+                 })
     render_recent_bottom(results, opts)
     by = {a.ticker: a for a in results}
     if ss.get("detail_sel") not in by:
@@ -729,6 +895,11 @@ with st.sidebar:
         else:
             st.caption("비어 있습니다. 아래 버튼으로 종목을 추가하세요.")
         st.button("⭐ 내 종목 관리", width="stretch", on_click=_open_dialog, args=("manage",))
+        if holdings_enabled():
+            if holdings_visible():
+                st.button("🔓 매입가·수익 숨기기", width="stretch", on_click=_lock)
+            else:
+                st.button("🔒 매입가·수익 보기", width="stretch", on_click=_open_dialog, args=("unlock",))
     elif source == "CSV 업로드":
         upload = st.file_uploader(
             "CSV 파일", type=["csv"],
@@ -747,6 +918,8 @@ with st.sidebar:
         st.caption(f"{icon} {text}")
         if ss.pop("just_saved", False):
             st.toast("watchlist.txt 에 저장했습니다", icon="✅")
+        if ss.get("holdings_saved"):
+            st.toast(ss.pop("holdings_saved") + " (비공개)", icon="🔒")
         if ss.get("unknown_lines"):
             st.warning("watchlist.txt 에서 알아보지 못한 줄: " + ", ".join(ss.unknown_lines))
     elif source == "CSV 업로드":
@@ -760,6 +933,8 @@ with st.sidebar:
 
 if ss.get("dialog") == "manage" and source == "Yahoo Finance":
     manage_dialog()
+elif ss.get("dialog") == "unlock":
+    unlock_dialog()
 elif ss.get("dialog") == "options" and view == VIEW_MAIN:
     options_dialog()
 

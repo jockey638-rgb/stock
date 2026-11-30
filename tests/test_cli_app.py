@@ -325,17 +325,78 @@ def test_recent_10_day_bottom_signal_button(fake_yahoo):
     assert not any("변화" in d.value.columns for d in at.dataframe)
 
 
-def test_toss_links_in_summary_and_detail(fake_yahoo):
+def test_summary_columns_and_toss_link_in_detail(fake_yahoo):
     at = _app()
-    summary = next(d for d in at.dataframe if "판단" in d.value.columns).value
-    assert "겹침" in summary.columns  # 신호 겹침 (2개 이상일 때만 표시, 아니면 '-')
-    assert list(summary["토스"]) == ["https://www.tossinvest.com/stocks/A005930/order",
-                                     "https://www.tossinvest.com/stocks/A069500/order",
-                                     "https://www.tossinvest.com/stocks/SPY/order"]
+    summary = next(d for d in at.dataframe if "20일선" in d.value.columns).value
+    assert list(summary.columns[:3]) == ["이름", "저점", "20일선"]
+    assert {"60일선", "1단계", "2단계", "3단계", "현재가"} <= set(summary.columns)
+    assert list(summary["수익"]) == ["-", "-", "-"]  # 보유 정보 없음 (비밀번호 없으면 열도 숨김)
     buttons = at.get("link_button")
     assert [b.proto.url for b in buttons] == ["https://www.tossinvest.com/stocks/A005930/order"]
     at.selectbox(key="detail_sel").set_value("SPY").run()
     assert at.get("link_button")[0].proto.url.endswith("/stocks/SPY/order")
+
+
+@pytest.fixture
+def fake_holdings(monkeypatch):
+    """비공개 Gist 대신 메모리."""
+    from stockscan import holdings_store as hs
+    state = {"data": {"005930.KS": {"q": 10.0, "p": 100.0}, "SPY": {"p": 50.0}}, "writes": 0}
+    monkeypatch.setattr(hs.GistHoldings, "read", lambda self: dict(state["data"]))
+
+    def write(self, holdings):
+        state["data"] = hs.clean(holdings)
+        state["writes"] += 1
+    monkeypatch.setattr(hs.GistHoldings, "write", write)
+    return state
+
+
+def summary_of(at):
+    return next(d for d in at.dataframe if "20일선" in d.value.columns)
+
+
+def test_holdings_hidden_until_password(fake_yahoo, fake_repo, fake_holdings):
+    secrets = {"GITHUB_TOKEN": "tok", "APP_PASSWORD": "1234"}
+    at = _app(secrets)
+    assert not at.exception, at.exception
+    assert "holdings" not in at.session_state  # 잠겨 있으면 불러오지도 않음
+    order = summary_of(at).proto.column_order
+    assert "매입가" not in order and "수익" not in order
+    assert not any("💰 보유" in c.value for c in at.caption)
+    at = click(at, "🔒 매입가·수익 보기")
+    at.text_input(key="unlock_pw").set_value("0000").run()
+    at = click(at, "확인")
+    assert any("맞지 않습니다" in e.value for e in at.error)
+    at.text_input(key="unlock_pw").set_value("1234").run()
+    at = click(at, "확인")
+    assert at.session_state["unlocked"] is True
+    tbl = summary_of(at)
+    assert {"매입가", "수익"} <= set(tbl.proto.column_order)
+    row = tbl.value.iloc[0]
+    assert row["매입가"] == "100.00" and row["수익"].startswith(f"{(row['현재가'] / 100 - 1) * 100:+.2f}%")
+    assert "(" in row["수익"] and "(" not in tbl.value.iloc[2]["수익"]  # 수량 없으면 금액 없이 %만
+    assert tbl.value.iloc[1]["수익"] == "-"
+    assert any("💰 보유 10주 · 매입가" in c.value for c in at.caption)
+    # 한 번에 입력 → 비공개 Gist 에 저장, 공개 watchlist.txt 에는 안 들어감
+    at = click(at, "⭐ 내 종목 관리")
+    at.text_area(key="dlg_hold_bulk").set_value("069500 3 30000\nNOPE 1 1").run()
+    at = click(at, key="dlg-hold-bulk")
+    assert fake_holdings["writes"] == 1 and fake_holdings["data"]["069500.KS"] == {"q": 3.0, "p": 30000.0}
+    assert any("1종목" in x.value for x in at.success) and any("NOPE 1 1" in w.value for w in at.warning)
+    at = click(at, key="del-SPY")
+    assert "SPY" not in fake_repo["text"] and "수량" not in fake_repo["text"] and "30000" not in fake_repo["text"]
+    # 다시 잠그면 숨김
+    at = click(at, "완료")
+    at = click(at, "🔓 매입가·수익 숨기기")
+    assert "매입가" not in summary_of(at).proto.column_order and "holdings" not in at.session_state
+
+
+def test_holdings_need_app_password(fake_yahoo, fake_repo, fake_holdings):
+    at = _app({"GITHUB_TOKEN": "tok"})
+    assert not any(b.label == "🔒 매입가·수익 보기" for b in at.button)
+    at = click(at, "⭐ 내 종목 관리")
+    assert any("APP_PASSWORD 를 설정하세요" in c.value for c in at.caption)
+    assert "매입가" not in summary_of(at).proto.column_order
 
 
 def test_analysis_is_cached_between_reruns(fake_yahoo, monkeypatch):
