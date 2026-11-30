@@ -46,7 +46,7 @@ def no_gist(monkeypatch):
     """보유 정보 Gist 는 기본적으로 빈 저장소로 (실제 GitHub 호출 안 함)."""
     from stockscan import holdings_store as hs
     monkeypatch.setattr(hs.GistHoldings, "read", lambda self: {})
-    monkeypatch.setattr(hs.GistHoldings, "write", lambda self, holdings: None)
+    monkeypatch.setattr(hs.GistHoldings, "write", lambda self, holdings, meta=None: None)
 
 
 @pytest.fixture
@@ -336,8 +336,12 @@ def test_recent_10_day_bottom_signal_button(fake_yahoo):
 def test_summary_columns_and_toss_link_in_detail(fake_yahoo):
     at = _app()
     summary = next(d for d in at.dataframe if "20일선" in d.value.columns).value
-    assert list(summary.columns[:3]) == ["이름", "저점", "20일선"]
-    assert {"60일선", "단계", "현재가"} <= set(summary.columns)
+    assert list(summary.columns[:4]) == ["이름", "토스", "저점", "20일선"]
+    assert list(summary["토스"]) == ["https://www.tossinvest.com/stocks/A005930/order",
+                                     "https://www.tossinvest.com/stocks/A069500/order",
+                                     "https://www.tossinvest.com/stocks/SPY/order"]
+    assert {"60일선", "단계", "현재가", "등락률"} <= set(summary.columns)
+    assert all(isinstance(v, float) for v in summary["등락률"])
     assert all(len(v.split(" · ")) == 3 and all("/" in x for x in v.split(" · ")) for v in summary["단계"])
     assert list(summary["수익"]) == ["-", "-", "-"]  # 보유 정보 없음 (토큰 없으면 열도 숨김)
     assert all(isinstance(v, float) for v in summary["20일선"]) and all(isinstance(v, float) for v in summary["60일선"])
@@ -351,11 +355,18 @@ def test_summary_columns_and_toss_link_in_detail(fake_yahoo):
 def fake_holdings(monkeypatch):
     """비공개 Gist 대신 메모리."""
     from stockscan import holdings_store as hs
-    state = {"data": {"005930.KS": {"q": 10.0, "p": 100.0}, "SPY": {"p": 50.0}}, "writes": 0}
-    monkeypatch.setattr(hs.GistHoldings, "read", lambda self: dict(state["data"]))
+    state = {"data": {"005930.KS": {"q": 10.0, "p": 100.0}, "SPY": {"p": 50.0}}, "writes": 0,
+             "meta": {"total_asset": 10000.0}}
 
-    def write(self, holdings):
+    def read(self):
+        self.meta = dict(state["meta"])
+        return dict(state["data"])
+    monkeypatch.setattr(hs.GistHoldings, "read", read)
+
+    def write(self, holdings, meta=None):
         state["data"] = hs.clean(holdings)
+        if meta is not None:
+            state["meta"] = hs.clean_meta(meta)
         state["writes"] += 1
     monkeypatch.setattr(hs.GistHoldings, "write", write)
     return state
@@ -380,7 +391,9 @@ def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo
     assert {"매입금액", "평가금액"} <= set(tbl.proto.column_order)
     assert row["매입금액"] == "1,000" and row["평가금액"].replace(",", "").replace(".", "").isdigit()
     assert tbl.value.iloc[2]["매입금액"] == "-"  # 수량이 없으면 금액 없음
-    assert any(c.value.startswith("💰 보유 합계 · 1종목 매입 1,000원") for c in at.caption)
+    totals = next(m.value for m in at.markdown if m.value.startswith("**💰 합계**"))
+    assert "| 총자산 |" in totals and "**10,000원**" in totals and "| 매입금액 |" in totals
+    assert "1,000원" in totals and "그 외 (현금·상품 등)" in totals and "평가손익" in totals
     assert not any("매입가·수익 보기" in b.label for b in at.button)
     # 고치기는 비밀번호 (APP_PASSWORD 설정 시)
     at = click(at, "⭐ 내 종목 관리")
@@ -391,6 +404,8 @@ def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo
     at = click(at, key="dlg-hold-bulk")
     assert fake_holdings["writes"] == 1 and fake_holdings["data"]["069500.KS"] == {"q": 3.0, "p": 30000.0}
     assert any("1종목" in x.value for x in at.success) and any("NOPE 1 1" in w.value for w in at.warning)
+    at.number_input(key="dlg_total_asset").set_value(20000.0).run()
+    assert fake_holdings["meta"] == {"total_asset": 20000.0} and fake_holdings["writes"] == 2
     # 공개 watchlist.txt 에는 보유 정보가 들어가지 않음
     at = click(at, key="del-SPY")
     assert "SPY" not in fake_repo["text"] and "30000" not in fake_repo["text"] and "100" not in fake_repo["text"]

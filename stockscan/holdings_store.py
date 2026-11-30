@@ -5,7 +5,8 @@
 secret Gist 는 목록·검색에 나오지 않지만 주소를 아는 사람은 볼 수 있다. 앱에서는 APP_PASSWORD 를
 입력한 뒤에만 보여 준다.
 
-저장 형식: {"version": 1, "holdings": {"005930.KS": {"q": 10, "p": 70000}, ...}}
+저장 형식: {"version": 1, "holdings": {"005930.KS": {"q": 10, "p": 70000}, ...},
+           "meta": {"total_asset": 계좌 총자산(원)}}
 """
 
 from __future__ import annotations
@@ -38,6 +39,18 @@ def clean(holdings) -> dict:
                 v[k] = x
         if v:
             out[str(t).upper()] = v
+    return out
+
+
+def clean_meta(meta) -> dict:
+    """계좌 정보: 총자산(total_asset, 0보다 큰 숫자)만."""
+    out = {}
+    try:
+        v = float((meta or {}).get("total_asset") or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v > 0:
+        out["total_asset"] = v
     return out
 
 
@@ -100,6 +113,7 @@ class GistHoldings:
         self._session = session
         self._timeout = timeout
         self.gist_id: str | None = None
+        self.meta: dict = {}  # 계좌 총자산 등 (read() 때 채움)
 
     def _req(self, method: str, path: str, **kw):
         import requests
@@ -135,6 +149,7 @@ class GistHoldings:
         if not self.gist_id:
             self.gist_id = self._find()
             if not self.gist_id:
+                self.meta = {}
                 return {}
         g = self._req("GET", f"/gists/{self.gist_id}") or {}
         f = (g.get("files") or {}).get(FILENAME) or {}
@@ -147,11 +162,14 @@ class GistHoldings:
             data = json.loads(content or "{}")
         except ValueError as e:
             raise HoldingsError("저장된 보유 정보 형식이 올바르지 않습니다") from e
+        self.meta = clean_meta(data.get("meta"))
         return clean(data.get("holdings", {}))
 
-    def write(self, holdings: dict) -> None:
-        body = json.dumps({"version": 1, "holdings": clean(holdings)}, ensure_ascii=False, indent=1,
-                          sort_keys=True)
+    def write(self, holdings: dict, meta: dict | None = None) -> None:
+        if meta is not None:
+            self.meta = clean_meta(meta)
+        body = json.dumps({"version": 1, "holdings": clean(holdings), "meta": self.meta},
+                          ensure_ascii=False, indent=1, sort_keys=True)
         files = {FILENAME: {"content": body}}
         if not self.gist_id:
             self.gist_id = self._find()

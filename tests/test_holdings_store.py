@@ -52,7 +52,7 @@ def test_gist_roundtrip_creates_secret_gist_once():
     (gid, g), = fake.gists.items()
     assert g["public"] is False and hs.FILENAME in g["files"]
     saved = json.loads(g["files"][hs.FILENAME]["content"])
-    assert saved == {"version": 1, "holdings": {"005930.KS": {"p": 70000.0, "q": 10.0}}}  # 0 은 빠짐
+    assert saved == {"version": 1, "holdings": {"005930.KS": {"p": 70000.0, "q": 10.0}}, "meta": {}}  # 0 은 빠짐
     store.write({"005930.KS": {"q": 20, "p": 65000}})
     assert [c[0] for c in fake.calls].count("POST") == 1  # 두 번째는 PATCH
     again = hs.GistHoldings("tok", session=fake)  # 새 세션도 같은 Gist 를 찾음
@@ -89,3 +89,17 @@ def test_parse_bulk_matches_codes_tickers_and_names():
     assert found == {"005930.KS": {"q": 10.0, "p": 70000.0}, "069500.KS": {"q": 5.0, "p": 35000.0},
                      "SPY": {"q": 2.0, "p": 512.5}}
     assert unknown == ["000660 1 100", "엉터리 줄"]  # 내 종목에 없거나 형식이 다름
+
+
+
+def test_meta_total_asset_roundtrip():
+    fake = FakeGist()
+    store = hs.GistHoldings("tok", session=fake)
+    store.write({"005930.KS": {"q": 1, "p": 2}}, {"total_asset": "150000000"})
+    again = hs.GistHoldings("tok", session=fake)
+    assert again.read() == {"005930.KS": {"q": 1.0, "p": 2.0}} and again.meta == {"total_asset": 150000000.0}
+    again.write({})  # meta 를 안 주면 기존 값 유지
+    third = hs.GistHoldings("tok", session=fake)
+    third.read()
+    assert third.meta == {"total_asset": 150000000.0}
+    assert hs.clean_meta({"total_asset": 0}) == {} and hs.clean_meta(None) == {}

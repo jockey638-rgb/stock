@@ -39,7 +39,7 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-30 · 플러스 빨강·마이너스 파랑"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-30 · 토스 링크·총자산 합계·등락률"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -197,9 +197,10 @@ def _load_holdings() -> None:
         return
     try:
         ss.holdings = store.read()
+        ss.holdings_meta = dict(store.meta)
         ss.pop("holdings_error", None)
     except hs.HoldingsError as e:
-        ss.holdings = {}
+        ss.holdings, ss.holdings_meta = {}, {}
         ss.holdings_error = str(e)
 
 
@@ -208,7 +209,7 @@ def _save_holdings(what: str) -> None:
     if store is None or not can_edit():
         return
     try:
-        store.write(ss.get("holdings", {}))
+        store.write(ss.get("holdings", {}), ss.get("holdings_meta", {}))
         ss.pop("holdings_error", None)
         ss.holdings_saved = what
     except hs.HoldingsError as e:
@@ -378,6 +379,12 @@ def _edit_holdings(key: str, order: list[str]) -> None:
         _save_holdings("보유 정보 저장: " + ", ".join(name_of(t) for t in changed))
 
 
+def _set_total_asset() -> None:
+    v = ss.get("dlg_total_asset") or 0
+    ss.holdings_meta = hs.clean_meta({**ss.get("holdings_meta", {}), "total_asset": v})
+    _save_holdings("총자산 저장")
+
+
 def _bulk_holdings() -> None:
     """'종목 수량 매입가' 여러 줄을 한 번에 반영."""
     text = str(ss.get("dlg_hold_bulk", ""))
@@ -505,6 +512,10 @@ def manage_dialog() -> None:
         st.text_area("여러 종목 한 번에 (한 줄에 '종목코드 수량 매입가')", key="dlg_hold_bulk", height=90,
                      placeholder="005930 10 70000\n069500 5 35000")
         st.button("보유 정보 넣기", key="dlg-hold-bulk", on_click=_bulk_holdings, width="stretch")
+        st.number_input("계좌 총자산 (원 · 현금·예금 등 앱이 모르는 자산 포함, 선택)", min_value=0.0, step=10000.0,
+                        value=float(ss.get("holdings_meta", {}).get("total_asset", 0.0)), format="%.0f",
+                        key="dlg_total_asset", on_change=_set_total_asset,
+                        help="증권사 앱의 계좌 총자산. 요약 표 아래 합계란에 보유 종목 비중과 그 외 자산이 나옵니다.")
         res = ss.pop("hold_bulk_result", None)
         if res:
             n, unknown = res
@@ -556,7 +567,9 @@ def render_detail(a: Analysis, links: bool = True) -> None:
     head_l, head_r = st.columns([3, 2], vertical_alignment="center")
     with head_l:
         st.subheader(a.title, anchor=False)
-        st.caption(f"기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}")
+        chg = day_change(a)
+        st.caption(f"기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}"
+                   + (f" {_sign_md(f'{chg:+.2f}%')}" if chg is not None else ""))
         buy, gain = profit(a) if links and holdings_visible() else (None, "-")
         if buy:
             q = ss.get("holdings", {}).get(a.ticker, {}).get("q")
@@ -743,6 +756,35 @@ def _sign_md(text: str) -> str:
     return f":red[{text}]" if s > 0 else f":blue[{text}]" if s < 0 else text
 
 
+def render_totals(results: list[Analysis]) -> None:
+    """요약 표 아래 합계란: 총자산 · 보유 평가금액(비중) · 매입금액 · 평가손익 · 그 외 자산."""
+    krw = [amounts(a) for a in results if a.ticker.upper().endswith((".KS", ".KQ"))]
+    krw = [x for x in krw if x]
+    total = ss.get("holdings_meta", {}).get("total_asset")
+    if not krw and not total:
+        return
+    buy = sum(b for b, _ in krw)
+    val = sum(v for _, v in krw)
+    won = lambda x: f"{x:,.0f}원"
+    cols, cells = [], []
+    if total:
+        cols.append("총자산"); cells.append(f"**{won(total)}**")
+    cols.append(f"보유 평가금액 ({len(krw)}종목)")
+    cells.append(won(val) + (f" ({val / total * 100:.1f}%)" if total else ""))
+    cols.append("매입금액"); cells.append(won(buy))
+    if buy:
+        pnl = f"{'+' if val >= buy else '-'}{won(abs(val - buy))} ({(val / buy - 1) * 100:+.2f}%)"
+        cols.append("평가손익"); cells.append(_sign_md(pnl))
+    if total:
+        rest = total - val
+        cols.append("그 외 (현금·상품 등)"); cells.append(won(rest) + f" ({rest / total * 100:.1f}%)")
+    st.markdown("**💰 합계**\n\n| " + " | ".join(cols) + " |\n|" + "---|" * len(cols) + "\n| "
+                + " | ".join(cells) + " |")
+    usd = [x for x in holdings_total(results) if "달러" in x]
+    if usd:
+        st.caption("해외 종목 (달러) · " + " | ".join(usd))
+
+
 def holdings_total(results: list[Analysis]) -> list[str]:
     """통화별(원화: 국내 종목, 달러: 그 외) 매입·평가 합계와 손익."""
     sums: dict[str, list[float]] = {}
@@ -760,15 +802,24 @@ def holdings_total(results: list[Analysis]) -> list[str]:
     return out
 
 
+def day_change(a: Analysis) -> float | None:
+    """금일 등락률 (%): 마지막 종가 / 전일 종가 - 1."""
+    c = a.frame["Close"].dropna()
+    if len(c) < 2 or not c.iloc[-2]:
+        return None
+    return round((float(c.iloc[-1]) / float(c.iloc[-2]) - 1) * 100, 2)
+
+
 def summary_row(a: Analysis, links: bool = True) -> dict:
     """요약 표 한 줄: 이름, 저점, 20·60일선, 1·2·3단계(한 칸), 매입가, 현재가, 수익."""
     show = links and holdings_visible()
     buy, gain = profit(a) if show else (None, "-")
     amt = amounts(a) if show else None
-    return {"이름": a.name or a.ticker, "저점": report.bottom_text(a),
+    return {"이름": a.name or a.ticker, "토스": toss_url(a.ticker) if links else None,
+            "저점": report.bottom_text(a),
             "20일선": _ma_cell(a, 20), "60일선": _ma_cell(a, 60),
             "단계": " · ".join(report.score_text(a, g) for g in ("stage1", "stage2", "stage3")), "매입가": _price(buy) if buy else "-",
-            "현재가": a.last_close,
+            "현재가": a.last_close, "등락률": day_change(a),
             "매입금액": _price(amt[0]) if amt else "-", "평가금액": _price(amt[1]) if amt else "-", "수익": gain}
 
 
@@ -783,15 +834,19 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
     ss.result_tickers = [a.ticker for a in results]
     summary = pd.DataFrame([summary_row(a, links) for a in results])
     # 플러스 빨강 · 마이너스 파랑 (값은 그대로라 열 정렬은 숫자 기준)
-    styled = (summary.style.map(_sign_css, subset=["20일선", "60일선", "수익"])
+    styled = (summary.style.map(_sign_css, subset=["20일선", "60일선", "등락률", "수익"])
               .format("{:+.1f}%", subset=["20일선", "60일선"], na_rep="-")
+              .format("{:+.2f}%", subset=["등락률"], na_rep="-")
               .format(_price, subset=["현재가"]))
     st.dataframe(styled, hide_index=True, width="stretch", key="summary_table",
                  on_select=_pick_from_table, selection_mode="single-row",
-                 column_order=("이름", "저점", "20일선", "60일선", "단계",
-                               *(("매입가", "현재가", "매입금액", "평가금액", "수익") if holdings_visible()
-                                 else ("현재가",))),
+                 column_order=("이름", "토스", "저점", "20일선", "60일선", "단계",
+                               *(("매입가", "현재가", "등락률", "매입금액", "평가금액", "수익")
+                                 if holdings_visible() else ("현재가", "등락률"))),
                  column_config={
+                     "토스": st.column_config.LinkColumn(
+                         "토스", display_text="열기 ↗", width="small",
+                         help="토스증권 종목 상세 화면을 새 탭으로 엽니다 (국내·미국 종목·ETF)"),
                      "저점": st.column_config.TextColumn(
                          "저점", help="저점 신호: 켜진 항목 수 · 가중 점수. 50% 이상 = 저점 구간 후보, "
                          "60% 이상 = 🔥강한 저점 신호"),
@@ -806,15 +861,14 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
                          "매입가", help="'⭐ 내 종목 관리 → 💰 보유 정보'에서 입력 (비공개 Gist 에 저장)"),
                      "현재가": st.column_config.NumberColumn("현재가", format="localized",
                                                           help="마지막 종가 (Yahoo·네이버, 15~20분 지연 가능)"),
+                     "등락률": st.column_config.NumberColumn("등락률", help="금일 등락률 (전일 종가 대비)"),
                      "매입금액": st.column_config.TextColumn("매입금액", help="수량 × 매입가"),
                      "평가금액": st.column_config.TextColumn("평가금액", help="수량 × 현재가"),
                      "수익": st.column_config.TextColumn(
                          "수익", help="매입가 대비 수익률 (수량을 넣으면 평가손익 금액도)"),
                  })
     if holdings_visible() and links:
-        total = holdings_total(results)
-        if total:
-            st.caption("💰 보유 합계 · " + " | ".join(total))
+        render_totals(results)
     render_recent_bottom(results, opts)
     by = {a.ticker: a for a in results}
     if ss.get("detail_sel") not in by:
