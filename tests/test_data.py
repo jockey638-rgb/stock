@@ -159,3 +159,18 @@ def test_fetch_falls_back_to_naver_for_korean_codes():
     assert t == "005930.KS" and yahoo.calls == ["005930.KS", "005930.KQ"]  # 숫자 코드는 Yahoo 먼저
     with pytest.raises(DataError):
         fetch("SPY", Empty(), fallback=NaverSource(session=FakeNaver()))  # 해외는 보조 출처 안 씀
+
+
+def test_market_open_by_market_hours():
+    from stockscan.data import market_open, market_of
+    kst = lambda s: pd.Timestamp(s, tz="Asia/Seoul")
+    assert market_of("005930.KS") == "KR" and market_of("0148J0") == "KR" and market_of("^KS11") == "KR"
+    assert market_of("QQQ") == "US" and market_of("^VIX") == "US"
+    assert market_open("005930.KS", kst("2026-11-30 10:00"))  # 월요일 장중
+    assert not market_open("005930.KS", kst("2026-11-30 08:59"))
+    assert market_open("005930.KS", kst("2026-11-30 16:05"))  # 지연 시세 확정 전까지
+    assert not market_open("005930.KS", kst("2026-11-30 16:10"))
+    assert not market_open("005930.KS", kst("2026-11-29 10:00"))  # 일요일
+    assert market_open("QQQ", kst("2026-12-01 00:30"))  # 뉴욕 11/30 10:30
+    assert not market_open("QQQ", kst("2026-11-30 10:00"))
+    assert market_open("QQQ", pd.Timestamp("2026-11-30 15:00"))  # 시간대 없으면 UTC

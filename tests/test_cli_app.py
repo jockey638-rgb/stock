@@ -450,6 +450,28 @@ def test_analysis_is_cached_between_reruns(fake_yahoo, monkeypatch):
     assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"]
 
 
+def test_refresh_button_fetches_prices_again(fake_yahoo, monkeypatch):
+    fetched = []
+    real = YahooSource.history
+
+    def counting(self, symbol, period="3y"):
+        fetched.append(symbol)
+        return real(self, symbol, period)
+
+    monkeypatch.setattr(YahooSource, "history", counting)
+    at = _app()
+    first = [s for s in fetched if not s.startswith("^")]
+    assert sorted(first) == ["005930.KS", "069500.KS", "SPY"]
+    assert any(c.value.startswith("시세 ") and " 기준" in c.value for c in at.caption)
+    at.selectbox(key="detail_sel").set_value("SPY").run()
+    assert len([s for s in fetched if not s.startswith("^")]) == 3  # 다시 그려도 캐시 사용
+    at = click(at, key="refresh_prices")
+    assert not at.exception, at.exception
+    assert len([s for s in fetched if not s.startswith("^")]) == 6  # 새로고침하면 다시 받음
+    assert fetched.count("^VIX") == 2  # VIX 도 다시
+    assert any("방금 새로 받았습니다" in c.value for c in at.caption)
+
+
 def test_verdict_styles_cover_all_codes():
     import ast
     src = Path(APP).read_text(encoding="utf-8")

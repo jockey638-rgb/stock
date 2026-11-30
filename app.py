@@ -26,7 +26,7 @@ from stockscan.backtest import Episode, evaluate, period_for
 from stockscan.backtest import summary_row as bt_summary_row
 from stockscan.backtest import to_markdown as bt_markdown
 from stockscan.chart import PALETTE, build_backtest_figure, build_figure, build_recent_bottom_figure
-from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
+from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv, market_open
 from stockscan.signals import GROUPS, MIN_BARS, Analysis, _price, bottom_history
 from stockscan.timing import analyze_full
 from stockscan.universe import (BUILTIN, Listing, fetch_korean_listings, merge, resolve_many, toss_url,
@@ -38,8 +38,9 @@ PERIODS = {"2y": "2년", "3y": "3년", "5y": "5년", "10y": "10년"}
 DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
-PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-30 · 계좌(총자산·투자가능 금액)"  # 배포 확인용 (사이드바 맨 아래에 표시)
+# 시세 캐시: 장중 10분, 장 밖 1시간, 실패는 5분 뒤 재시도. '🔄 시세 새로고침'은 바로 다시 받음
+PRICE_TTL, PRICE_TTL_OPEN, ERROR_TTL = 3600, 600, 300
+APP_VERSION = "2026-11-30 · 계좌(총자산·투자가능 금액)·시세 새로고침"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -270,7 +271,10 @@ def load_many(symbols: list[str], period: str) -> list[tuple[str, str | None, pd
 
     def fresh(key) -> bool:
         v = cache.get(key)
-        return bool(v) and now - v[0] < (PRICE_TTL if v[3] is None else ERROR_TTL)
+        if not v:
+            return False
+        ttl = ERROR_TTL if v[3] is not None else PRICE_TTL_OPEN if market_open(v[1] or key[0]) else PRICE_TTL
+        return now - v[0] < ttl
 
     todo = [s for s in dict.fromkeys(symbols) if not fresh((s, period))]
 
@@ -289,7 +293,24 @@ def load_many(symbols: list[str], period: str) -> list[tuple[str, str | None, pd
     return [(s, *cache[(s, period)][1:]) for s in symbols]
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+def _refresh_prices(symbols: list[str], period: str) -> None:
+    """'🔄 시세 새로고침': 이 종목들의 시세 캐시와 VIX·비교 지수를 지우고 다시 받게 한다."""
+    cache, lock = _price_cache()
+    with lock:
+        for s in symbols:
+            cache.pop((s, period), None)
+    load_close.clear()
+    ss.prices_refreshed = True
+
+
+def prices_as_of(symbols: list[str], period: str) -> pd.Timestamp | None:
+    """이 종목들의 시세를 받은 시각 중 가장 이른 때 (한국 시간)."""
+    cache, _ = _price_cache()
+    ts = [cache[(s, period)][0] for s in symbols if (s, period) in cache]
+    return pd.Timestamp(min(ts), unit="s", tz="UTC").tz_convert("Asia/Seoul") if ts else None
+
+
+@st.cache_data(ttl=PRICE_TTL_OPEN, show_spinner=False)
 def load_close(ticker: str, period: str) -> pd.Series | None:
     try:
         df = YahooSource().history(ticker, period=period)
@@ -1082,8 +1103,8 @@ with st.sidebar:
         if st.button("CSV 분석하기", type="primary", width="stretch", disabled=upload is None):
             ss.csv_ran = True
 
-    st.caption("시세는 1시간 동안 캐시됩니다. Yahoo 데이터는 15~20분 지연되거나 "
-               "요청 제한으로 실패할 수 있습니다. 실패하면 CSV 업로드를 사용하세요.")
+    st.caption("시세는 장중 10분, 장 밖에서는 1시간 동안 캐시합니다 (결과 위 '🔄 시세 새로고침'으로 바로 다시 받기). "
+               "Yahoo 데이터는 15~20분 지연되거나 요청 제한으로 실패할 수 있습니다. 실패하면 CSV 업로드를 사용하세요.")
     _commit_sha = wf.detect_commit()
     st.caption(f"앱 버전 {APP_VERSION}" + (f" · 커밋 {_commit_sha}" if _commit_sha else ""))
 
@@ -1182,6 +1203,14 @@ else:
         with st.expander(f"⚠️ 시세를 가져오지 못한 종목 {len(failed)}개", expanded=len(failed) <= 3):
             for f in failed:
                 st.caption(f)
+    as_of = prices_as_of(committed["tickers"], committed["period"])
+    c1, c2 = st.columns([3, 1], vertical_alignment="center")
+    c1.caption((f"시세 {as_of:%m/%d %H:%M} 기준" if as_of is not None else "시세")
+               + " · 장중에는 10분, 장 밖에서는 1시간마다 새로 받습니다 (Yahoo 국내 시세는 15~20분 지연)"
+               + (" · ✅ 방금 새로 받았습니다" if ss.pop("prices_refreshed", False) else ""))
+    c2.button("🔄 시세 새로고침", key="refresh_prices", width="stretch", on_click=_refresh_prices,
+              args=(committed["tickers"], committed["period"]),
+              help="저장해 둔 시세를 버리고 지금 다시 받아 분석합니다 (가격이 바뀐 종목은 다시 분석해 시간이 걸릴 수 있음)")
 
 if results:
     render_results(results, opts, links=source == "Yahoo Finance")

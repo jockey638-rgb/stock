@@ -33,6 +33,24 @@ _COLUMN_ALIASES = {
 }
 
 
+# 장 시간 (현지 시각, 평일). 마감 뒤에도 지연 시세(15~20분)가 확정될 때까지 잠시 '열림'으로 본다.
+_MARKET_HOURS = {"KR": ("Asia/Seoul", (9, 0), (16, 10)), "US": ("America/New_York", (9, 30), (16, 30))}
+_KR_INDEX = ("^KS11", "^KQ11", "^KS200")
+
+
+def market_of(ticker: str) -> str:
+    t = (ticker or "").upper()
+    return "KR" if t.endswith((".KS", ".KQ")) or t in _KR_INDEX or _KR_ANY.match(t) else "US"
+
+
+def market_open(ticker: str, now: pd.Timestamp | None = None) -> bool:
+    """그 종목의 시장이 지금 장중인지 (평일 장 시간 기준, 공휴일은 따지지 않음)."""
+    tz, start, end = _MARKET_HOURS[market_of(ticker)]
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    local = (now if now.tzinfo else now.tz_localize("UTC")).tz_convert(tz)
+    return local.weekday() < 5 and start <= (local.hour, local.minute) < end
+
+
 class DataError(Exception):
     """데이터를 가져오지 못했을 때."""
 
