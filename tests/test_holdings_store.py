@@ -103,3 +103,22 @@ def test_meta_total_asset_roundtrip():
     third.read()
     assert third.meta == {"total_asset": 150000000.0}
     assert hs.clean_meta({"total_asset": 0}) == {} and hs.clean_meta(None) == {}
+
+
+def test_meta_keeps_cash_and_entry_dates():
+    meta = hs.clean_meta({"total_asset": "1000", "total_asset_at": "2026-11-30", "cash": 250,
+                          "cash_at": "어제", "junk": 1})
+    assert meta == {"total_asset": 1000.0, "total_asset_at": "2026-11-30", "cash": 250.0}
+    assert hs.clean_meta({"cash": 0, "cash_at": "2026-11-30"}) == {}  # 값을 지우면 날짜도 지움
+
+
+def test_account_headroom_and_buyable():
+    acc = hs.Account(total=1000.0, risky=150.0, cash=300.0)
+    assert acc.ratio == pytest.approx(0.15)
+    assert acc.headroom == pytest.approx(550.0)  # 1000 × 70% − 150
+    assert acc.buyable == pytest.approx(300.0)  # 현금이 더 적음
+    assert hs.Account(total=1000.0, risky=150.0, cash=None).buyable == pytest.approx(550.0)
+    over = hs.Account(total=1000.0, risky=800.0, cash=300.0)
+    assert over.headroom == pytest.approx(-100.0) and over.buyable == 0.0  # 한도 초과
+    none = hs.Account(total=None, risky=150.0, cash=None)
+    assert none.ratio is None and none.headroom is None and none.buyable is None

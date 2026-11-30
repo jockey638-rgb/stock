@@ -39,7 +39,7 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-30 · 토스 링크·총자산 합계·등락률"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-30 · 계좌(총자산·투자가능 금액)"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -379,10 +379,12 @@ def _edit_holdings(key: str, order: list[str]) -> None:
         _save_holdings("보유 정보 저장: " + ", ".join(name_of(t) for t in changed))
 
 
-def _set_total_asset() -> None:
-    v = ss.get("dlg_total_asset") or 0
-    ss.holdings_meta = hs.clean_meta({**ss.get("holdings_meta", {}), "total_asset": v})
-    _save_holdings("총자산 저장")
+def _set_meta(field: str, label: str) -> None:
+    """계좌 총자산·주문가능 현금을 입력한 날짜와 함께 저장."""
+    today = pd.Timestamp.now(tz="Asia/Seoul").strftime("%Y-%m-%d")
+    meta = {**ss.get("holdings_meta", {}), field: ss.get(f"dlg_{field}") or 0, f"{field}_at": today}
+    ss.holdings_meta = hs.clean_meta(meta)
+    _save_holdings(f"{label} 저장")
 
 
 def _bulk_holdings() -> None:
@@ -512,10 +514,18 @@ def manage_dialog() -> None:
         st.text_area("여러 종목 한 번에 (한 줄에 '종목코드 수량 매입가')", key="dlg_hold_bulk", height=90,
                      placeholder="005930 10 70000\n069500 5 35000")
         st.button("보유 정보 넣기", key="dlg-hold-bulk", on_click=_bulk_holdings, width="stretch")
-        st.number_input("계좌 총자산 (원 · 현금·예금 등 앱이 모르는 자산 포함, 선택)", min_value=0.0, step=10000.0,
-                        value=float(ss.get("holdings_meta", {}).get("total_asset", 0.0)), format="%.0f",
-                        key="dlg_total_asset", on_change=_set_total_asset,
-                        help="증권사 앱의 계좌 총자산. 요약 표 아래 합계란에 보유 종목 비중과 그 외 자산이 나옵니다.")
+        meta = ss.get("holdings_meta", {})
+        c1, c2 = st.columns(2)
+        c1.number_input("계좌 총자산 (원, 선택)", min_value=0.0, step=10000.0,
+                        value=float(meta.get("total_asset", 0.0)), format="%.0f",
+                        key="dlg_total_asset", on_change=_set_meta, args=("total_asset", "총자산"),
+                        help="증권사 앱의 계좌 총자산 (현금·예금 등 앱이 모르는 자산 포함). "
+                             "요약 표 위 '💼 계좌'에 위험자산 비중과 추가 한도가 나옵니다.")
+        c2.number_input("주문가능 현금 (원, 선택)", min_value=0.0, step=10000.0,
+                        value=float(meta.get("cash", 0.0)), format="%.0f",
+                        key="dlg_cash", on_change=_set_meta, args=("cash", "주문가능 현금"),
+                        help="증권사 앱의 '주문가능금액'(예수금). 상품에 묶인 돈은 빼고 지금 바로 살 수 있는 현금. "
+                             "매수·매도 뒤에는 다시 입력하세요.")
         res = ss.pop("hold_bulk_result", None)
         if res:
             n, unknown = res
@@ -756,20 +766,73 @@ def _sign_md(text: str) -> str:
     return f":red[{text}]" if s > 0 else f":blue[{text}]" if s < 0 else text
 
 
-def render_totals(results: list[Analysis]) -> None:
-    """요약 표 아래 합계란: 총자산 · 보유 평가금액(비중) · 매입금액 · 평가손익 · 그 외 자산."""
+def _krw_holdings(results: list[Analysis]) -> tuple[int, float, float]:
+    """국내 보유 종목 (종목 수, 매입금액 합, 평가금액 합)."""
     krw = [amounts(a) for a in results if a.ticker.upper().endswith((".KS", ".KQ"))]
     krw = [x for x in krw if x]
-    total = ss.get("holdings_meta", {}).get("total_asset")
-    if not krw and not total:
+    return len(krw), sum(b for b, _ in krw), sum(v for _, v in krw)
+
+
+def _won(x: float) -> str:
+    return f"{x:,.0f}원"
+
+
+def _entered(meta: dict, field: str) -> str:
+    """'11/30 입력' (입력 날짜를 모르면 '직접 입력')."""
+    at = meta.get(f"{field}_at")
+    return f"{int(at[5:7])}/{int(at[8:10])} 입력" if at else "직접 입력"
+
+
+def _card(label: str, value: str, sub: str, main: bool = False) -> str:
+    border = "2px solid rgba(128,128,128,.7)" if main else "1px solid rgba(128,128,128,.35)"
+    return (f"<div style='flex:1 1 170px;border:{border};border-radius:10px;padding:8px 12px'>"
+            f"<div style='font-size:.82em;opacity:.75'>{label}</div>"
+            f"<div style='font-size:1.4em;font-weight:700;line-height:1.35'>{value}</div>"
+            f"<div style='font-size:.75em;opacity:.65'>{sub}</div></div>")
+
+
+def render_account(results: list[Analysis]) -> None:
+    """요약 표 위 '💼 계좌': 총자산 · 위험자산(비중) · 위험자산 추가 한도 · 주문가능 현금 · 바로 투자 가능."""
+    meta = ss.get("holdings_meta", {})
+    total, cash = meta.get("total_asset"), meta.get("cash")
+    if not (total or cash):
         return
-    buy = sum(b for b, _ in krw)
-    val = sum(v for _, v in krw)
-    won = lambda x: f"{x:,.0f}원"
+    n, _, risky = _krw_holdings(results)
+    acc = hs.Account(total=total, risky=risky, cash=cash)
+    lim = f"{acc.limit * 100:.0f}%"
+    cards = []
+    if total:
+        cards.append(_card("총자산", _won(total), _entered(meta, "total_asset")))
+    cards.append(_card(f"위험자산 (보유 {n}종목)", _won(risky),
+                       f"비중 {acc.ratio * 100:.1f}% · 한도 {lim}" if total else "현재가 기준 평가금액"))
+    if total:
+        h = acc.headroom
+        cards.append(_card("위험자산 추가 한도", _won(max(h, 0.0)),
+                           f"총자산 × {lim} − 위험자산" if h >= 0 else f"⚠️ 한도 {_won(-h)} 초과"))
+    cards.append(_card("주문가능 현금", _won(cash) if cash else "-",
+                       _entered(meta, "cash") if cash else "⭐ 내 종목 관리에서 입력"))
+    if total and cash:
+        cards.append(_card("바로 투자 가능", _won(acc.buyable), "추가 한도와 주문가능 현금 중 작은 값", main=True))
+    st.markdown("#### 💼 계좌")
+    st.markdown("<div style='display:flex;flex-wrap:wrap;gap:8px;margin:0 0 6px'>" + "".join(cards) + "</div>",
+                unsafe_allow_html=True)
+    st.caption(f"위험자산 한도 {lim}는 퇴직연금(DC·IRP) 기준이며 계좌·상품에 따라 다를 수 있으니 증권사에서 "
+               "확인하세요. 보유 정보에 넣은 국내 종목을 모두 위험자산으로 계산합니다 (채권혼합형·TDF 등 "
+               "안전자산으로 분류되는 ETF가 있으면 실제 한도는 더 큽니다). 총자산·주문가능 현금은 직접 입력한 "
+               "값이라 매매 뒤에는 '⭐ 내 종목 관리 → 💰 보유 정보'에서 다시 입력하세요.")
+
+
+def render_totals(results: list[Analysis]) -> None:
+    """요약 표 아래 합계란: 총자산 · 보유 평가금액(비중) · 매입금액 · 평가손익 · 그 외 자산."""
+    n, buy, val = _krw_holdings(results)
+    total = ss.get("holdings_meta", {}).get("total_asset")
+    if not n and not total:
+        return
+    won = _won
     cols, cells = [], []
     if total:
         cols.append("총자산"); cells.append(f"**{won(total)}**")
-    cols.append(f"보유 평가금액 ({len(krw)}종목)")
+    cols.append(f"보유 평가금액 ({n}종목)")
     cells.append(won(val) + (f" ({val / total * 100:.1f}%)" if total else ""))
     cols.append("매입금액"); cells.append(won(buy))
     if buy:
@@ -829,6 +892,8 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
         render_recent_bottom(results, opts)
         render_detail(results[0], links=links)
         return
+    if holdings_visible() and links:
+        render_account(results)
     st.markdown(f"#### 요약 · {len(results)}종목")
     st.caption("행을 누르면 아래에 그 종목의 상세 분석이 나옵니다. 열 이름을 누르면 정렬됩니다.")
     ss.result_tickers = [a.ticker for a in results]

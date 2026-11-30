@@ -2,17 +2,19 @@
 
 내 종목 목록(watchlist.txt)은 공개 저장소에 있으므로, 보유 수량·매입가는 그곳에 넣지 않고
 앱 Secrets 의 GITHUB_TOKEN 으로 비공개(secret) Gist 하나를 찾거나 만들어 JSON 으로 저장한다.
-secret Gist 는 목록·검색에 나오지 않지만 주소를 아는 사람은 볼 수 있다. 앱에서는 APP_PASSWORD 를
-입력한 뒤에만 보여 준다.
+secret Gist 는 목록·검색에 나오지 않지만 주소를 아는 사람은 볼 수 있다. 앱 화면에는 비밀번호 없이
+보이고, 고칠 때만 APP_PASSWORD 를 묻는다.
 
 저장 형식: {"version": 1, "holdings": {"005930.KS": {"q": 10, "p": 70000}, ...},
-           "meta": {"total_asset": 계좌 총자산(원)}}
+           "meta": {"total_asset": 계좌 총자산(원), "cash": 주문가능 현금(원),
+                    "total_asset_at": "YYYY-MM-DD", "cash_at": "YYYY-MM-DD"}}
 """
 
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 
 API = "https://api.github.com"
 FILENAME = "stockscan-holdings.json"
@@ -42,16 +44,52 @@ def clean(holdings) -> dict:
     return out
 
 
+META_AMOUNTS = ("total_asset", "cash")  # 계좌 총자산, 주문가능 현금(예수금)
+RISK_LIMIT = 0.70  # 퇴직연금(DC·IRP) 위험자산 한도 (계좌 종류에 따라 다를 수 있음)
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 def clean_meta(meta) -> dict:
-    """계좌 정보: 총자산(total_asset, 0보다 큰 숫자)만."""
+    """계좌 정보: 총자산·주문가능 현금(0보다 큰 숫자)과 각각 입력한 날짜(YYYY-MM-DD)."""
+    meta = meta if isinstance(meta, dict) else {}
     out = {}
-    try:
-        v = float((meta or {}).get("total_asset") or 0)
-    except (TypeError, ValueError):
-        v = 0.0
-    if v > 0:
-        out["total_asset"] = v
+    for k in META_AMOUNTS:
+        try:
+            v = float(meta.get(k) or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > 0:
+            out[k] = v
+            at = meta.get(f"{k}_at")
+            if isinstance(at, str) and _DATE.match(at):
+                out[f"{k}_at"] = at
     return out
+
+
+@dataclass
+class Account:
+    """계좌 요약. risky = 보유 종목 평가금액(모두 위험자산으로 봄)."""
+
+    total: float | None
+    risky: float
+    cash: float | None
+    limit: float = RISK_LIMIT
+
+    @property
+    def ratio(self) -> float | None:
+        """위험자산 비중."""
+        return self.risky / self.total if self.total else None
+
+    @property
+    def headroom(self) -> float | None:
+        """위험자산 추가 한도 = 총자산 × 한도 − 위험자산 (음수면 한도 초과)."""
+        return self.total * self.limit - self.risky if self.total else None
+
+    @property
+    def buyable(self) -> float | None:
+        """지금 위험자산으로 바로 살 수 있는 금액 = min(추가 한도, 주문가능 현금)."""
+        vals = [v for v in (self.headroom, self.cash) if v is not None]
+        return max(0.0, min(vals)) if vals else None
 
 
 def apply_edits(holdings: dict, order: list[str], edited_rows: dict) -> tuple[dict, list[str]]:

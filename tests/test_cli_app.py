@@ -356,7 +356,7 @@ def fake_holdings(monkeypatch):
     """비공개 Gist 대신 메모리."""
     from stockscan import holdings_store as hs
     state = {"data": {"005930.KS": {"q": 10.0, "p": 100.0}, "SPY": {"p": 50.0}}, "writes": 0,
-             "meta": {"total_asset": 10000.0}}
+             "meta": {"total_asset": 10000.0, "total_asset_at": "2026-11-28", "cash": 500.0}}
 
     def read(self):
         self.meta = dict(state["meta"])
@@ -395,6 +395,13 @@ def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo
     assert "| 총자산 |" in totals and "**10,000원**" in totals and "| 매입금액 |" in totals
     assert "1,000원" in totals and "그 외 (현금·상품 등)" in totals and "평가손익" in totals
     assert not any("매입가·수익 보기" in b.label for b in at.button)
+    # 요약 표 위 계좌: 총자산 · 위험자산 · 추가 한도(10,000 × 70% − 평가금액) · 주문가능 현금 · 바로 투자 가능
+    assert any(m.value == "#### 💼 계좌" for m in at.markdown)
+    cards = next(m.value for m in at.markdown if "위험자산 추가 한도" in m.value)
+    val = 10 * row["현재가"]
+    assert "10,000원" in cards and "11/28 입력" in cards and f"{val:,.0f}원" in cards
+    assert f"{7000 - val:,.0f}원" in cards and "500원" in cards and "바로 투자 가능" in cards
+    assert f"비중 {val / 100:.1f}%" in cards
     # 고치기는 비밀번호 (APP_PASSWORD 설정 시)
     at = click(at, "⭐ 내 종목 관리")
     assert not any(t.key == "dlg_hold_bulk" for t in at.text_area)
@@ -405,7 +412,11 @@ def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo
     assert fake_holdings["writes"] == 1 and fake_holdings["data"]["069500.KS"] == {"q": 3.0, "p": 30000.0}
     assert any("1종목" in x.value for x in at.success) and any("NOPE 1 1" in w.value for w in at.warning)
     at.number_input(key="dlg_total_asset").set_value(20000.0).run()
-    assert fake_holdings["meta"] == {"total_asset": 20000.0} and fake_holdings["writes"] == 2
+    meta = fake_holdings["meta"]
+    assert meta["total_asset"] == 20000.0 and meta["cash"] == 500.0 and fake_holdings["writes"] == 2
+    assert meta["total_asset_at"] != "2026-11-28" and len(meta["total_asset_at"]) == 10  # 오늘 날짜
+    at.number_input(key="dlg_cash").set_value(0.0).run()
+    assert "cash" not in fake_holdings["meta"] and fake_holdings["writes"] == 3
     # 공개 watchlist.txt 에는 보유 정보가 들어가지 않음
     at = click(at, key="del-SPY")
     assert "SPY" not in fake_repo["text"] and "30000" not in fake_repo["text"] and "100" not in fake_repo["text"]
