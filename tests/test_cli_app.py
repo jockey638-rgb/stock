@@ -337,8 +337,10 @@ def test_summary_columns_and_toss_link_in_detail(fake_yahoo):
     at = _app()
     summary = next(d for d in at.dataframe if "20일선" in d.value.columns).value
     assert list(summary.columns[:3]) == ["이름", "저점", "20일선"]
-    assert {"60일선", "1단계", "2단계", "3단계", "현재가"} <= set(summary.columns)
-    assert list(summary["수익"]) == ["-", "-", "-"]  # 보유 정보 없음 (비밀번호 없으면 열도 숨김)
+    assert {"60일선", "단계", "현재가"} <= set(summary.columns)
+    assert all(len(v.split(" · ")) == 3 and all("/" in x for x in v.split(" · ")) for v in summary["단계"])
+    assert list(summary["수익"]) == ["-", "-", "-"]  # 보유 정보 없음 (토큰 없으면 열도 숨김)
+    assert all(isinstance(v, float) for v in summary["20일선"]) and all(isinstance(v, float) for v in summary["60일선"])
     buttons = at.get("link_button")
     assert [b.proto.url for b in buttons] == ["https://www.tossinvest.com/stocks/A005930/order"]
     at.selectbox(key="detail_sel").set_value("SPY").run()
@@ -374,7 +376,11 @@ def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo
     assert row["매입가"] == "100.00" and row["수익"].startswith(f"{(row['현재가'] / 100 - 1) * 100:+.2f}%")
     assert "(" in row["수익"] and "(" not in tbl.value.iloc[2]["수익"]  # 수량 없으면 금액 없이 %만
     assert tbl.value.iloc[1]["수익"] == "-"
-    assert any("💰 보유 10주 · 매입가" in c.value for c in at.caption)
+    assert any("💰 보유 10주 · 매입가" in c.value and "매입금액 1,000" in c.value for c in at.caption)
+    assert {"매입금액", "평가금액"} <= set(tbl.proto.column_order)
+    assert row["매입금액"] == "1,000" and row["평가금액"].replace(",", "").replace(".", "").isdigit()
+    assert tbl.value.iloc[2]["매입금액"] == "-"  # 수량이 없으면 금액 없음
+    assert any(c.value.startswith("💰 보유 합계 · 1종목 매입 1,000원") for c in at.caption)
     assert not any("매입가·수익 보기" in b.label for b in at.button)
     # 고치기는 비밀번호 (APP_PASSWORD 설정 시)
     at = click(at, "⭐ 내 종목 관리")

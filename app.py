@@ -25,7 +25,7 @@ from stockscan.backtest import MARK as BT_MARK
 from stockscan.backtest import Episode, evaluate, period_for
 from stockscan.backtest import summary_row as bt_summary_row
 from stockscan.backtest import to_markdown as bt_markdown
-from stockscan.chart import build_backtest_figure, build_figure, build_recent_bottom_figure
+from stockscan.chart import PALETTE, build_backtest_figure, build_figure, build_recent_bottom_figure
 from stockscan.data import DataError, YahooSource, default_benchmark, fetch, load_csv
 from stockscan.signals import GROUPS, MIN_BARS, Analysis, _price, bottom_history
 from stockscan.timing import analyze_full
@@ -39,7 +39,7 @@ DEFAULT_OPT = {"period": "3y", "bench": "", "market": True}
 DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SPY", "SPDR S&P 500 ETF")]
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 PRICE_TTL, ERROR_TTL = 3600, 300  # 시세 캐시 1시간, 실패는 5분 뒤 재시도
-APP_VERSION = "2026-11-30 · 매입가·수익 바로 표시"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-11-30 · 플러스 빨강·마이너스 파랑"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -560,7 +560,10 @@ def render_detail(a: Analysis, links: bool = True) -> None:
         buy, gain = profit(a) if links and holdings_visible() else (None, "-")
         if buy:
             q = ss.get("holdings", {}).get(a.ticker, {}).get("q")
-            st.caption(f"💰 보유 {'' if not q else f'{q:,.0f}주 · '}매입가 {_price(buy)} · 수익 {gain}")
+            amt = amounts(a)
+            money = f" · 매입금액 {_price(amt[0])} · 평가금액 {_price(amt[1])}" if amt else ""
+            st.caption(f"💰 보유 {'' if not q else f'{q:,.0f}주 · '}매입가 {_price(buy)}{money} · "
+                       f"수익 {_sign_md(gain)}")
     with head_r:
         st.badge(a.verdict, color=color, icon=icon)
         b = a.scores["bottom"].score
@@ -690,12 +693,10 @@ def render_recent_bottom(results: list[Analysis], opts: dict) -> None:
                          column_order=["이름", "변화", *cols], key="recent_bottom_table")
 
 
-def _ma_cell(a: Analysis, n: int) -> str:
+def _ma_cell(a: Analysis, n: int) -> float | None:
+    """종가가 n일 이동평균선보다 몇 % 위(+)·아래(−)인지."""
     m = getattr(a, "ma", {}).get(n)
-    if m is None:
-        return "-"
-    tail = f"({m.days}일)" if m.state in ("탈환", "이탈") else ""
-    return f"{m.state}{tail} {m.gap * 100:+.1f}%"
+    return None if m is None else round(m.gap * 100, 1)
 
 
 def profit(a: Analysis) -> tuple[float | None, str]:
@@ -711,14 +712,64 @@ def profit(a: Analysis) -> tuple[float | None, str]:
     return p, text
 
 
+def amounts(a: Analysis) -> tuple[float, float] | None:
+    """(매입금액, 평가금액). 수량·매입가가 모두 있어야 계산."""
+    h = ss.get("holdings", {}).get(a.ticker, {})
+    if not (h.get("p") and h.get("q")):
+        return None
+    return h["q"] * h["p"], h["q"] * a.last_close
+
+
+def _sign(v) -> int:
+    """+ 이면 1, - 이면 -1, 그 외 0 (숫자 또는 '+1.2% (...)' 같은 문구)."""
+    if v is None or (isinstance(v, float) and v != v):
+        return 0
+    if isinstance(v, str):
+        t = v.strip()[:1]
+        return 1 if t == "+" else -1 if t in ("-", "−") else 0
+    return 1 if v > 0 else -1 if v < 0 else 0
+
+
+def _sign_css(v) -> str:
+    """한국식: 플러스 빨강, 마이너스 파랑 (차트와 같은 색, 다크 모드는 밝은 톤)."""
+    c = PALETTE.get(theme_type(), PALETTE["light"])
+    s = _sign(v)
+    return f"color: {c['up']}" if s > 0 else f"color: {c['down']}" if s < 0 else ""
+
+
+def _sign_md(text: str) -> str:
+    """캡션 글자색: :red[...] / :blue[...]."""
+    s = _sign(text)
+    return f":red[{text}]" if s > 0 else f":blue[{text}]" if s < 0 else text
+
+
+def holdings_total(results: list[Analysis]) -> list[str]:
+    """통화별(원화: 국내 종목, 달러: 그 외) 매입·평가 합계와 손익."""
+    sums: dict[str, list[float]] = {}
+    for a in results:
+        amt = amounts(a)
+        if amt:
+            cur = "원" if a.ticker.upper().endswith((".KS", ".KQ")) else "달러"
+            acc = sums.setdefault(cur, [0.0, 0.0, 0])
+            acc[0] += amt[0]; acc[1] += amt[1]; acc[2] += 1
+    out = []
+    for cur, (buy, val, n) in sums.items():
+        fmt = (lambda x: f"{x:,.0f}") if cur == "원" else (lambda x: f"{x:,.2f}")
+        pnl = f"{'+' if val >= buy else '-'}{fmt(abs(val - buy))}{cur} ({(val / buy - 1) * 100:+.2f}%)"
+        out.append(f"{n}종목 매입 {fmt(buy)}{cur} · 평가 {fmt(val)}{cur} · 손익 {_sign_md(pnl)}")
+    return out
+
+
 def summary_row(a: Analysis, links: bool = True) -> dict:
-    """요약 표 한 줄: 이름, 저점, 20·60일선, 1~3단계, 매입가, 현재가, 수익."""
-    buy, gain = profit(a) if links and holdings_visible() else (None, "-")
+    """요약 표 한 줄: 이름, 저점, 20·60일선, 1·2·3단계(한 칸), 매입가, 현재가, 수익."""
+    show = links and holdings_visible()
+    buy, gain = profit(a) if show else (None, "-")
+    amt = amounts(a) if show else None
     return {"이름": a.name or a.ticker, "저점": report.bottom_text(a),
             "20일선": _ma_cell(a, 20), "60일선": _ma_cell(a, 60),
-            "1단계": report.score_text(a, "stage1"), "2단계": report.score_text(a, "stage2"),
-            "3단계": report.score_text(a, "stage3"), "매입가": _price(buy) if buy else "-",
-            "현재가": a.last_close, "수익": gain}
+            "단계": " · ".join(report.score_text(a, g) for g in ("stage1", "stage2", "stage3")), "매입가": _price(buy) if buy else "-",
+            "현재가": a.last_close,
+            "매입금액": _price(amt[0]) if amt else "-", "평가금액": _price(amt[1]) if amt else "-", "수익": gain}
 
 
 def render_results(results: list[Analysis], opts: dict, links: bool = True) -> None:
@@ -731,28 +782,39 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
     st.caption("행을 누르면 아래에 그 종목의 상세 분석이 나옵니다. 열 이름을 누르면 정렬됩니다.")
     ss.result_tickers = [a.ticker for a in results]
     summary = pd.DataFrame([summary_row(a, links) for a in results])
-    st.dataframe(summary, hide_index=True, width="stretch", key="summary_table",
+    # 플러스 빨강 · 마이너스 파랑 (값은 그대로라 열 정렬은 숫자 기준)
+    styled = (summary.style.map(_sign_css, subset=["20일선", "60일선", "수익"])
+              .format("{:+.1f}%", subset=["20일선", "60일선"], na_rep="-")
+              .format(_price, subset=["현재가"]))
+    st.dataframe(styled, hide_index=True, width="stretch", key="summary_table",
                  on_select=_pick_from_table, selection_mode="single-row",
-                 column_order=("이름", "저점", "20일선", "60일선", "1단계", "2단계", "3단계",
-                               *(("매입가", "현재가", "수익") if holdings_visible() else ("현재가",))),
+                 column_order=("이름", "저점", "20일선", "60일선", "단계",
+                               *(("매입가", "현재가", "매입금액", "평가금액", "수익") if holdings_visible()
+                                 else ("현재가",))),
                  column_config={
                      "저점": st.column_config.TextColumn(
                          "저점", help="저점 신호: 켜진 항목 수 · 가중 점수. 50% 이상 = 저점 구간 후보, "
                          "60% 이상 = 🔥강한 저점 신호"),
-                     "20일선": st.column_config.TextColumn(
-                         "20일선", help="종가와 20일 이동평균선. 탈환 = 최근 10거래일 안에 아래에서 위로 올라섬, "
-                         "이탈 = 위에서 아래로 내려감 (괄호는 몇 거래일째), % = 종가와 이평선 차이"),
-                     "60일선": st.column_config.TextColumn("60일선", help="종가와 60일 이동평균선 (20일선과 같은 방식)"),
-                     "1단계": st.column_config.TextColumn("1단계", help="상승 전환 1단계 · 초기: 켜진 항목 수"),
-                     "2단계": st.column_config.TextColumn("2단계", help="상승 전환 2단계 · 확인: 켜진 항목 수"),
-                     "3단계": st.column_config.TextColumn("3단계", help="상승 추세 3단계 · 확정: 켜진 항목 수"),
+                     "20일선": st.column_config.NumberColumn(
+                         "20일선", format="%+.1f%%", help="종가가 20일 이동평균선보다 몇 % 위(+)·아래(−)인지. "
+                         "탈환·이탈 날짜는 상세 화면 '시장 환경 · 참고'에"),
+                     "60일선": st.column_config.NumberColumn(
+                         "60일선", format="%+.1f%%", help="종가가 60일 이동평균선보다 몇 % 위(+)·아래(−)인지"),
+                     "단계": st.column_config.TextColumn(
+                         "1·2·3단계", help="켜진 항목 수: 상승 전환 1단계(초기) · 2단계(확인) · 3단계(확정)"),
                      "매입가": st.column_config.TextColumn(
                          "매입가", help="'⭐ 내 종목 관리 → 💰 보유 정보'에서 입력 (비공개 Gist 에 저장)"),
                      "현재가": st.column_config.NumberColumn("현재가", format="localized",
                                                           help="마지막 종가 (Yahoo·네이버, 15~20분 지연 가능)"),
+                     "매입금액": st.column_config.TextColumn("매입금액", help="수량 × 매입가"),
+                     "평가금액": st.column_config.TextColumn("평가금액", help="수량 × 현재가"),
                      "수익": st.column_config.TextColumn(
                          "수익", help="매입가 대비 수익률 (수량을 넣으면 평가손익 금액도)"),
                  })
+    if holdings_visible() and links:
+        total = holdings_total(results)
+        if total:
+            st.caption("💰 보유 합계 · " + " | ".join(total))
     render_recent_bottom(results, opts)
     by = {a.ticker: a for a in results}
     if ss.get("detail_sel") not in by:
