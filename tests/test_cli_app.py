@@ -41,6 +41,14 @@ def fake_yahoo(monkeypatch, tmp_path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def no_gist(monkeypatch):
+    """보유 정보 Gist 는 기본적으로 빈 저장소로 (실제 GitHub 호출 안 함)."""
+    from stockscan import holdings_store as hs
+    monkeypatch.setattr(hs.GistHoldings, "read", lambda self: {})
+    monkeypatch.setattr(hs.GistHoldings, "write", lambda self, holdings: None)
+
+
 @pytest.fixture
 def fake_repo(monkeypatch):
     """GitHub 의 watchlist.txt 를 메모리로 흉내 낸다."""
@@ -355,48 +363,39 @@ def summary_of(at):
     return next(d for d in at.dataframe if "20일선" in d.value.columns)
 
 
-def test_holdings_hidden_until_password(fake_yahoo, fake_repo, fake_holdings):
+def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo, fake_holdings):
     secrets = {"GITHUB_TOKEN": "tok", "APP_PASSWORD": "1234"}
     at = _app(secrets)
     assert not at.exception, at.exception
-    assert "holdings" not in at.session_state  # 잠겨 있으면 불러오지도 않음
-    order = summary_of(at).proto.column_order
-    assert "매입가" not in order and "수익" not in order
-    assert not any("💰 보유" in c.value for c in at.caption)
-    at = click(at, "🔒 매입가·수익 보기")
-    at.text_input(key="unlock_pw").set_value("0000").run()
-    at = click(at, "확인")
-    assert any("맞지 않습니다" in e.value for e in at.error)
-    at.text_input(key="unlock_pw").set_value("1234").run()
-    at = click(at, "확인")
-    assert at.session_state["unlocked"] is True
+    assert at.session_state["holdings"] == {"005930.KS": {"q": 10.0, "p": 100.0}, "SPY": {"p": 50.0}}
     tbl = summary_of(at)
-    assert {"매입가", "수익"} <= set(tbl.proto.column_order)
+    assert {"매입가", "현재가", "수익"} <= set(tbl.proto.column_order)  # 비밀번호 없이 바로 보임
     row = tbl.value.iloc[0]
     assert row["매입가"] == "100.00" and row["수익"].startswith(f"{(row['현재가'] / 100 - 1) * 100:+.2f}%")
     assert "(" in row["수익"] and "(" not in tbl.value.iloc[2]["수익"]  # 수량 없으면 금액 없이 %만
     assert tbl.value.iloc[1]["수익"] == "-"
     assert any("💰 보유 10주 · 매입가" in c.value for c in at.caption)
-    # 한 번에 입력 → 비공개 Gist 에 저장, 공개 watchlist.txt 에는 안 들어감
+    assert not any("매입가·수익 보기" in b.label for b in at.button)
+    # 고치기는 비밀번호 (APP_PASSWORD 설정 시)
     at = click(at, "⭐ 내 종목 관리")
+    assert not any(t.key == "dlg_hold_bulk" for t in at.text_area)
+    at.text_input(key="dlg_pw").set_value("1234").run()
+    at = click(at, "확인")
     at.text_area(key="dlg_hold_bulk").set_value("069500 3 30000\nNOPE 1 1").run()
     at = click(at, key="dlg-hold-bulk")
     assert fake_holdings["writes"] == 1 and fake_holdings["data"]["069500.KS"] == {"q": 3.0, "p": 30000.0}
     assert any("1종목" in x.value for x in at.success) and any("NOPE 1 1" in w.value for w in at.warning)
+    # 공개 watchlist.txt 에는 보유 정보가 들어가지 않음
     at = click(at, key="del-SPY")
-    assert "SPY" not in fake_repo["text"] and "수량" not in fake_repo["text"] and "30000" not in fake_repo["text"]
-    # 다시 잠그면 숨김
-    at = click(at, "완료")
-    at = click(at, "🔓 매입가·수익 숨기기")
-    assert "매입가" not in summary_of(at).proto.column_order and "holdings" not in at.session_state
+    assert "SPY" not in fake_repo["text"] and "30000" not in fake_repo["text"] and "100" not in fake_repo["text"]
 
 
-def test_holdings_need_app_password(fake_yahoo, fake_repo, fake_holdings):
-    at = _app({"GITHUB_TOKEN": "tok"})
-    assert not any(b.label == "🔒 매입가·수익 보기" for b in at.button)
-    at = click(at, "⭐ 내 종목 관리")
-    assert any("APP_PASSWORD 를 설정하세요" in c.value for c in at.caption)
+def test_holdings_need_github_token(fake_yahoo):
+    at = _app()
     assert "매입가" not in summary_of(at).proto.column_order
+    at = click(at, "⭐ 내 종목 관리")
+    assert any("GITHUB_TOKEN(gist 권한)" in c.value for c in at.caption)
+    assert not any(t.key == "dlg_hold_bulk" for t in at.text_area)
 
 
 def test_analysis_is_cached_between_reruns(fake_yahoo, monkeypatch):
