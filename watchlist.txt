@@ -7,6 +7,7 @@
 411060.KS ACE KRX금현물
 0148J0.KS TIGER 코리아휴머노이드로봇산업
 0053L0.KS TIGER 차이나휴머노이드로봇
+455850.KS SOL AI반도체소부장
 005930.KS 삼성전자
 069500.KS KODEX 200
 SPY       SPDR S&P 500 ETF
@@ -27,7 +28,6 @@ QQQ       Invesco QQQ (나스닥 100)
 SOXL      Direxion 반도체 3배 ETF
 0209D0.KS KODEX 전고체배터리ESS TOP2플러스
 0183J0.KS TIGER 미국우주테크
-455850.KS SOL AI반도체소부장
 453870.KS TIGER 인도니프티50
 475050.KS ACE KPOP포커스
 0246X0.KS SOL 글로벌DRAM반도체플러스
