@@ -19,6 +19,7 @@ import streamlit as st
 
 from stockscan import report
 from stockscan import holdings_store as hs
+from stockscan import sortable
 from stockscan import watchlist_file as wf
 from stockscan.backtest import CRITERIA as BT_CRITERIA
 from stockscan.backtest import MARK as BT_MARK
@@ -40,7 +41,7 @@ DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SP
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 # 시세 캐시: 장중 10분, 장 밖 1시간, 실패는 5분 뒤 재시도. '🔄 시세 새로고침'은 바로 다시 받음
 PRICE_TTL, PRICE_TTL_OPEN, ERROR_TTL = 3600, 600, 300
-APP_VERSION = "2026-11-30 · 계좌(총자산·투자가능 금액)·시세 새로고침"  # 배포 확인용 (사이드바 맨 아래에 표시)
+APP_VERSION = "2026-12-01 · 내 종목 끌어서 순서 변경"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -382,6 +383,27 @@ def _remove(ticker: str) -> None:
     _save(f"내 종목 삭제: {name_of(ticker)}")
 
 
+def _drag_order() -> None:
+    """끌어서 바꾼 순서 반영 (되돌리기 가능)."""
+    try:
+        new = sortable.apply_order(ss.watch, ss["watch_sort"]["order"]["order"])
+    except (KeyError, TypeError):
+        new = None
+    if new is not None and new != ss.watch:
+        ss.undo = (list(ss.watch), "방금 바꾼 순서")
+        ss.watch = new
+        _save("내 종목 순서 변경")
+
+
+def _drag_remove() -> None:
+    try:
+        t = ss["watch_sort"]["remove"]["t"]
+    except (KeyError, TypeError):
+        t = None
+    if t in ss.watch:
+        _remove(t)
+
+
 def _move(ticker: str, step: int) -> None:
     w = list(ss.watch)
     i = w.index(ticker)
@@ -440,6 +462,12 @@ def _open_dialog(name: str) -> None:
 def _close_dialog() -> None:
     ss.dialog = None
     _save()
+
+
+try:  # 끌어서 순서 바꾸는 목록 (Streamlit 내장 커스텀 컴포넌트, 없으면 ↑↓ 버튼)
+    _watch_sort = st.components.v2.component(sortable.NAME, css=sortable.CSS, js=sortable.JS)
+except Exception:
+    _watch_sort = None
 
 
 @st.dialog("⭐ 내 종목 관리", width="large", on_dismiss=_close_dialog)
@@ -501,8 +529,14 @@ def manage_dialog() -> None:
         st.button(f"↩︎ {ss.undo[1]} 되돌리기", key="dlg-undo", on_click=_undo)
     if not ss.watch:
         st.caption("비어 있습니다. 위에서 검색해 추가하세요.")
+    if ss.watch and _watch_sort is not None:
+        st.caption("줄을 잡고 위아래로 끌면 순서가 바뀝니다 (모바일은 왼쪽 ⠿ 를 잡고 끌기). "
+                   "요약 표도 이 순서로 나옵니다.")
+        _watch_sort(key="watch_sort", data={"items": [{"t": t, "name": name_of(t), "code": code_of(t)}
+                                                      for t in ss.watch]},
+                    on_order_change=_drag_order, on_remove_change=_drag_remove)
     last = len(ss.watch) - 1
-    for i, t in enumerate(ss.watch):
+    for i, t in enumerate(ss.watch if _watch_sort is None else []):  # 오래된 Streamlit: ↑↓ 버튼
         with st.container(horizontal=True, vertical_alignment="center", gap="small",
                           wrap=False, key=f"row-{t}"):
             st.markdown(f"**{name_of(t)}** <span style='opacity:.6'>{code_of(t)}</span>",

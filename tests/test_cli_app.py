@@ -73,6 +73,51 @@ def fake_repo(monkeypatch):
     return state
 
 
+def sort_list(at):
+    """'⭐ 내 종목' 끌어서 순서 바꾸는 목록 (커스텀 컴포넌트)."""
+    return next((e for e in at.get("bidi_component") if e.proto.id.endswith("-watch_sort")), None)
+
+
+def sort_items(at) -> list[str]:
+    return [it["t"] for it in json.loads(sort_list(at).proto.json)["items"]]
+
+
+def fire(at, name: str, value: dict):
+    """목록 컴포넌트가 브라우저에서 보내는 상태 값(끌어서 놓기 'order', 삭제 'remove')을 흉내 낸다."""
+    import time
+    cid = sort_list(at).proto.id
+    sent = getattr(at, "_sort_state", {})
+    sent = {**sent, name: {**value, "at": time.time()}}  # 브라우저처럼 지금까지 보낸 값 전체를 보냄
+    at._sort_state = sent
+    tree = at._tree
+    states = tree.get_widget_states
+
+    def with_state():
+        ws = states()
+        w = ws.widgets.add()
+        w.id = cid
+        w.json_value = json.dumps(sent)
+        return ws
+
+    tree.get_widget_states = with_state
+    return at.run()
+
+
+def drag(at, order: list[str]):
+    return fire(at, "order", {"order": order})
+
+
+def remove(at, ticker: str):
+    return fire(at, "remove", {"t": ticker})
+
+
+def move_up(at, ticker: str):
+    w = list(at.session_state["watch"])
+    i = w.index(ticker)
+    w[i - 1], w[i] = w[i], w[i - 1]
+    return drag(at, w)
+
+
 def test_cli_csv(tmp_path, capsys):
     path = tmp_path / "x.csv"
     uptrend().rename_axis("Date").to_csv(path)
@@ -146,11 +191,11 @@ def test_manage_dialog_search_add_move_remove_undo(fake_yahoo):
     at = click(at, key="dlg-direct-add")
     assert "000660.KS" in at.session_state["watch"]
 
-    at = click(at, key="up-000001.KS")
+    at = move_up(at, "000001.KS")
     w = at.session_state["watch"]
     assert w.index("000001.KS") < w.index("SPY")
 
-    at = click(at, key="del-069500.KS")
+    at = remove(at, "069500.KS")
     assert "069500.KS" not in at.session_state["watch"]
     at = click(at, key="dlg-undo")
     assert "069500.KS" in at.session_state["watch"]
@@ -159,7 +204,7 @@ def test_manage_dialog_search_add_move_remove_undo(fake_yahoo):
 
 def test_close_without_token_keeps_changes_but_warns(fake_yahoo):
     at = click(_app(), "⭐ 내 종목 관리")
-    at = click(at, key="del-SPY")
+    at = remove(at, "SPY")
     at = click(at, key="dlg-done")
     assert at.session_state["dialog"] is None
     assert at.session_state["watch"] == ["005930.KS", "069500.KS"]
@@ -214,12 +259,12 @@ def test_repo_mode_saves_each_change_immediately(fake_yahoo, fake_repo):
     at = _app(secrets)
     assert any("바로 GitHub 에 자동 저장" in c.value for c in at.caption)
     at = click(at, "⭐ 내 종목 관리")
-    at = click(at, key="del-SPY")
+    at = remove(at, "SPY")
     assert fake_repo["writes"] == 1 and "SPY" not in fake_repo["text"]  # 팝업을 닫지 않아도 저장
     at.text_area(key="dlg_direct").set_value("리노공업").run()
     at = click(at, key="dlg-direct-add")
     assert fake_repo["writes"] == 2 and "058470.KQ 리노공업" in fake_repo["text"]
-    at = click(at, key="up-058470.KQ")
+    at = move_up(at, "058470.KQ")
     assert fake_repo["writes"] == 3
     assert fake_repo["messages"] == ["내 종목 삭제: SPDR S&P 500 ETF (앱에서 수정)",
                                      "내 종목 추가: 리노공업 (앱에서 수정)",
@@ -233,12 +278,36 @@ def test_repo_mode_saves_each_change_immediately(fake_yahoo, fake_repo):
     assert fake_repo["writes"] == 3
 
 
+def test_drag_to_reorder_saves_and_can_undo(fake_yahoo, fake_repo):
+    at = click(_app({"GITHUB_TOKEN": "tok"}), "⭐ 내 종목 관리")
+    assert sort_items(at) == ["005930.KS", "069500.KS", "SPY"]
+    assert any("잡고 위아래로 끌면" in c.value for c in at.caption)
+    assert not any(b.key and str(b.key).startswith(("up-", "dn-", "del-")) for b in at.button)
+    at = drag(at, ["SPY", "005930.KS", "069500.KS"])
+    assert not at.exception, at.exception
+    assert at.session_state["watch"] == ["SPY", "005930.KS", "069500.KS"]
+    assert sort_items(at) == ["SPY", "005930.KS", "069500.KS"]
+    assert fake_repo["writes"] == 1 and fake_repo["messages"] == ["내 종목 순서 변경 (앱에서 수정)"]
+    assert fake_repo["text"].index("SPY") < fake_repo["text"].index("005930.KS")
+    at = drag(at, ["SPY", "005930.KS"])  # 목록 구성이 다르면 무시
+    assert at.session_state["watch"] == ["SPY", "005930.KS", "069500.KS"] and fake_repo["writes"] == 1
+    at = click(at, key="dlg-undo")
+    assert at.session_state["watch"] == ["005930.KS", "069500.KS", "SPY"] and fake_repo["writes"] == 2
+    at = drag(at, ["SPY", "005930.KS", "069500.KS"])  # 되돌린 뒤 같은 순서로 다시 끌어도 반영
+    assert at.session_state["watch"] == ["SPY", "005930.KS", "069500.KS"] and fake_repo["writes"] == 3
+    at = remove(at, "069500.KS")
+    assert at.session_state["watch"] == ["SPY", "005930.KS"] and "069500.KS" not in fake_repo["text"]
+    at = click(at, key="dlg-undo")
+    at = drag(at, ["005930.KS", "SPY", "069500.KS"])  # 예전에 보낸 삭제 값이 다시 적용되지 않음
+    assert at.session_state["watch"] == ["005930.KS", "SPY", "069500.KS"]
+
+
 def test_repo_search_add_and_undo_save_immediately(fake_yahoo, fake_repo):
     at = click(_app({"GITHUB_TOKEN": "tok"}), "⭐ 내 종목 관리")
     at.text_input(key="dlg_query").set_value("테스트").run()
     at = click(at, key="dlg-add-000001.KS")
     assert "000001.KS 테스트전자" in fake_repo["text"]
-    at = click(at, key="del-069500.KS")
+    at = remove(at, "069500.KS")
     at = click(at, key="dlg-undo")
     assert fake_repo["writes"] == 3 and "069500.KS" in fake_repo["text"]
 
@@ -254,7 +323,7 @@ def test_repo_without_write_permission_warns_before_editing(fake_yahoo, fake_rep
 def test_repo_save_failure_shows_error_and_retry(fake_yahoo, fake_repo):
     fake_repo["fail_write"] = "토큰에 저장소 쓰기 권한이 없습니다"
     at = click(_app({"GITHUB_TOKEN": "tok"}), "⭐ 내 종목 관리")
-    at = click(at, key="del-SPY")
+    at = remove(at, "SPY")
     assert fake_repo["writes"] == 0
     assert any("저장 실패" in e.value for e in at.error)
     assert any("저장 안 됨" in m.value for m in at.markdown)
@@ -275,14 +344,14 @@ def test_repo_read_failure_uses_deployed_file(fake_yahoo, fake_repo):
 def test_password_protects_editing(fake_yahoo, fake_repo):
     secrets = {"GITHUB_TOKEN": "tok", "APP_PASSWORD": "1234"}
     at = click(_app(secrets), "⭐ 내 종목 관리")
-    assert not any(b.key and str(b.key).startswith("del-") for b in at.button)
+    assert sort_list(at) is None
     at.text_input(key="dlg_pw").set_value("wrong").run()
     at = click(at, "확인")
     assert any("맞지 않습니다" in e.value for e in at.error)
     at.text_input(key="dlg_pw").set_value("1234").run()
     at = click(at, "확인")
     assert at.session_state["unlocked"] is True
-    assert any(b.key == "del-SPY" for b in at.button)
+    assert sort_items(at) == ["005930.KS", "069500.KS", "SPY"]
 
 
 def test_backtest_view_runs(fake_yahoo):
@@ -418,7 +487,7 @@ def test_holdings_shown_without_password_and_saved_to_gist(fake_yahoo, fake_repo
     at.number_input(key="dlg_cash").set_value(0.0).run()
     assert "cash" not in fake_holdings["meta"] and fake_holdings["writes"] == 3
     # 공개 watchlist.txt 에는 보유 정보가 들어가지 않음
-    at = click(at, key="del-SPY")
+    at = remove(at, "SPY")
     assert "SPY" not in fake_repo["text"] and "30000" not in fake_repo["text"] and "100" not in fake_repo["text"]
 
 
