@@ -19,6 +19,7 @@ import streamlit as st
 
 from stockscan import report
 from stockscan import holdings_store as hs
+from stockscan import live
 from stockscan import sortable
 from stockscan import watchlist_file as wf
 from stockscan.backtest import CRITERIA as BT_CRITERIA
@@ -41,7 +42,8 @@ DEFAULT_ITEMS = [("005930.KS", "삼성전자"), ("069500.KS", "KODEX 200"), ("SP
 BUILTIN_BY_TICKER = {it.ticker: it for it in BUILTIN}
 # 시세 캐시: 장중 10분, 장 밖 1시간, 실패는 5분 뒤 재시도. '🔄 시세 새로고침'은 바로 다시 받음
 PRICE_TTL, PRICE_TTL_OPEN, ERROR_TTL = 3600, 600, 300
-APP_VERSION = "2026-12-01 · 내 종목 끌어서 순서 변경"  # 배포 확인용 (사이드바 맨 아래에 표시)
+LIVE_EVERY = 60  # 현재가(요약 표·계좌·합계)는 1분마다 다시 받아 그 부분만 다시 그림
+APP_VERSION = "2026-12-02 · 현재가 1분마다 자동 갱신"  # 배포 확인용 (사이드바 맨 아래에 표시)
 
 # 판단 코드 → (배지 색, 아이콘)
 VERDICT_STYLE = {
@@ -301,6 +303,7 @@ def _refresh_prices(symbols: list[str], period: str) -> None:
         for s in symbols:
             cache.pop((s, period), None)
     load_close.clear()
+    load_quotes.clear()
     ss.prices_refreshed = True
 
 
@@ -309,6 +312,12 @@ def prices_as_of(symbols: list[str], period: str) -> pd.Timestamp | None:
     cache, _ = _price_cache()
     ts = [cache[(s, period)][0] for s in symbols if (s, period) in cache]
     return pd.Timestamp(min(ts), unit="s", tz="UTC").tz_convert("Asia/Seoul") if ts else None
+
+
+@st.cache_data(ttl=LIVE_EVERY - 10, show_spinner=False)
+def load_quotes(tickers: tuple[str, ...]) -> dict[str, live.Quote]:
+    """장이 열린 종목의 현재가 (국내 네이버 실시간, 해외 Yahoo). 모든 접속자가 함께 씀."""
+    return live.live_quotes(list(tickers))
 
 
 @st.cache_data(ttl=PRICE_TTL_OPEN, show_spinner=False)
@@ -633,8 +642,14 @@ def render_detail(a: Analysis, links: bool = True) -> None:
     with head_l:
         st.subheader(a.title, anchor=False)
         chg = day_change(a)
-        st.caption(f"기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}"
-                   + (f" {_sign_md(f'{chg:+.2f}%')}" if chg is not None else ""))
+        chg_md = f" {_sign_md(f'{chg:+.2f}%')}" if chg is not None else ""
+        q = quote(a) if links else None
+        if q is not None:
+            at = f"{pd.Timestamp(q.at):%H:%M} " if q.at else ""
+            st.caption(f"현재가 {_price(q.price)}{chg_md} ({at}{q.source}) · "
+                       f"신호는 일봉 기준 (기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)})")
+        else:
+            st.caption(f"기준일 {a.last_date:%Y-%m-%d} · 종가 {_price(a.last_close)}{chg_md}")
         buy, gain = profit(a) if links and holdings_visible() else (None, "-")
         if buy:
             q = ss.get("holdings", {}).get(a.ticker, {}).get("q")
@@ -708,8 +723,9 @@ def _pick_from_table() -> None:
     except Exception:
         rows = []
     tickers = ss.get("result_tickers", [])
-    if rows and rows[0] < len(tickers):
+    if rows and rows[0] < len(tickers) and ss.get("detail_sel") != tickers[rows[0]]:
         ss.detail_sel = tickers[rows[0]]
+        ss.pick_rerun = True  # 상세 화면은 fragment 밖이라 앱 전체를 다시 그려야 함
 
 
 RECENT_DAYS = 10
@@ -777,16 +793,27 @@ def _ma_cell(a: Analysis, n: int) -> float | None:
     return None if m is None else round(m.gap * 100, 1)
 
 
+def quote(a: Analysis) -> live.Quote | None:
+    """장중 현재가 (없으면 None → 일봉 종가 사용)."""
+    return ss.get("live", {}).get(a.ticker)
+
+
+def cur_price(a: Analysis) -> float:
+    q = quote(a)
+    return q.price if q else a.last_close
+
+
 def profit(a: Analysis) -> tuple[float | None, str]:
     """(매입가, 수익 문구). 보유 정보가 없으면 (None, '-')."""
     h = ss.get("holdings", {}).get(a.ticker, {})
     p, q = h.get("p"), h.get("q")
     if not p:
         return None, "-"
-    pct = a.last_close / p - 1
+    now = cur_price(a)
+    pct = now / p - 1
     text = f"{pct * 100:+.2f}%"
     if q:
-        text += f" ({(a.last_close - p) * q:+,.0f})"
+        text += f" ({(now - p) * q:+,.0f})"
     return p, text
 
 
@@ -795,7 +822,7 @@ def amounts(a: Analysis) -> tuple[float, float] | None:
     h = ss.get("holdings", {}).get(a.ticker, {})
     if not (h.get("p") and h.get("q")):
         return None
-    return h["q"] * h["p"], h["q"] * a.last_close
+    return h["q"] * h["p"], h["q"] * cur_price(a)
 
 
 def _sign(v) -> int:
@@ -921,7 +948,10 @@ def holdings_total(results: list[Analysis]) -> list[str]:
 
 
 def day_change(a: Analysis) -> float | None:
-    """금일 등락률 (%): 마지막 종가 / 전일 종가 - 1."""
+    """금일 등락률 (%): 장중에는 현재가 / 전일 종가 - 1, 그 외에는 마지막 종가 기준."""
+    q = quote(a)
+    if q is not None and q.change_pct is not None:
+        return q.change_pct
     c = a.frame["Close"].dropna()
     if len(c) < 2 or not c.iloc[-2]:
         return None
@@ -937,16 +967,27 @@ def summary_row(a: Analysis, links: bool = True) -> dict:
             "저점": report.bottom_text(a),
             "20일선": _ma_cell(a, 20), "60일선": _ma_cell(a, 60),
             "단계": " · ".join(report.score_text(a, g) for g in ("stage1", "stage2", "stage3")), "매입가": _price(buy) if buy else "-",
-            "현재가": a.last_close, "등락률": day_change(a),
+            "현재가": cur_price(a), "등락률": day_change(a),
             "매입금액": _price(amt[0]) if amt else "-", "평가금액": _price(amt[1]) if amt else "-", "수익": gain}
 
 
-def render_results(results: list[Analysis], opts: dict, links: bool = True) -> None:
-    """links: 토스증권 링크 표시 (CSV 업로드는 티커가 아니라 표시 이름이라 끔)."""
-    if len(results) == 1:
-        render_recent_bottom(results, opts)
-        render_detail(results[0], links=links)
-        return
+def live_caption(results: list[Analysis]) -> None:
+    qs = [ss.live[a.ticker] for a in results if a.ticker in ss.get("live", {})]
+    if qs:
+        src = "·".join(sorted({q.source for q in qs}))
+        st.caption(f"⏱ 현재가 {pd.Timestamp.now(tz='Asia/Seoul'):%H:%M:%S} 기준 · {len(qs)}/{len(results)}종목 실시간"
+                   f" ({src}) · 장중에는 1분마다 자동으로 바뀝니다. 저점·단계 신호와 20·60일선은 일봉 기준")
+    else:
+        st.caption("⏱ 지금 장이 열린 종목이 없어 현재가는 마지막 종가입니다 · 장중에는 1분마다 자동으로 바뀝니다")
+
+
+def render_live(results: list[Analysis], links: bool = True) -> None:
+    """계좌 · 요약 표 · 합계. 장중에 1분마다 이 부분만 다시 그린다 (현재가만 새로 받음)."""
+    if ss.pop("pick_rerun", False):
+        st.rerun()  # 요약 표에서 고른 종목의 상세 화면은 이 부분 밖이라 전체를 다시 그림
+    ss.live = load_quotes(tuple(a.ticker for a in results)) if links else {}
+    if links:
+        live_caption(results)
     if holdings_visible() and links:
         render_account(results)
     st.markdown(f"#### 요약 · {len(results)}종목")
@@ -979,8 +1020,9 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
                          "1·2·3단계", help="켜진 항목 수: 상승 전환 1단계(초기) · 2단계(확인) · 3단계(확정)"),
                      "매입가": st.column_config.TextColumn(
                          "매입가", help="'⭐ 내 종목 관리 → 💰 보유 정보'에서 입력 (비공개 Gist 에 저장)"),
-                     "현재가": st.column_config.NumberColumn("현재가", format="localized",
-                                                          help="마지막 종가 (Yahoo·네이버, 15~20분 지연 가능)"),
+                     "현재가": st.column_config.NumberColumn(
+                         "현재가", format="localized", help="장중에는 현재가 (국내 네이버 실시간·해외 Yahoo, "
+                         "1분마다 갱신), 장 밖에서는 마지막 종가"),
                      "등락률": st.column_config.NumberColumn("등락률", help="금일 등락률 (전일 종가 대비)"),
                      "매입금액": st.column_config.TextColumn("매입금액", help="수량 × 매입가"),
                      "평가금액": st.column_config.TextColumn("평가금액", help="수량 × 현재가"),
@@ -989,6 +1031,19 @@ def render_results(results: list[Analysis], opts: dict, links: bool = True) -> N
                  })
     if holdings_visible() and links:
         render_totals(results)
+
+
+def render_results(results: list[Analysis], opts: dict, links: bool = True) -> None:
+    """links: 토스증권 링크 표시 (CSV 업로드는 티커가 아니라 표시 이름이라 끔)."""
+    if len(results) == 1:
+        ss.live = load_quotes((results[0].ticker,)) if links else {}
+        render_recent_bottom(results, opts)
+        render_detail(results[0], links=links)
+        return
+    if links:  # 현재가가 바뀌는 부분만 1분마다 다시 그림
+        st.fragment(render_live, run_every=LIVE_EVERY)(results, links)
+    else:
+        render_live(results, links)
     render_recent_bottom(results, opts)
     by = {a.ticker: a for a in results}
     if ss.get("detail_sel") not in by:
@@ -1137,7 +1192,8 @@ with st.sidebar:
         if st.button("CSV 분석하기", type="primary", width="stretch", disabled=upload is None):
             ss.csv_ran = True
 
-    st.caption("시세는 장중 10분, 장 밖에서는 1시간 동안 캐시합니다 (결과 위 '🔄 시세 새로고침'으로 바로 다시 받기). "
+    st.caption("현재가는 장중 1분마다 자동으로 바뀝니다 (국내 네이버 실시간, 해외 Yahoo). 신호 계산용 일봉은 장중 10분, "
+               "장 밖에서는 1시간 동안 캐시합니다 (결과 위 '🔄 시세 새로고침'으로 바로 다시 받기). "
                "Yahoo 데이터는 15~20분 지연되거나 요청 제한으로 실패할 수 있습니다. 실패하면 CSV 업로드를 사용하세요.")
     _commit_sha = wf.detect_commit()
     st.caption(f"앱 버전 {APP_VERSION}" + (f" · 커밋 {_commit_sha}" if _commit_sha else ""))
@@ -1239,8 +1295,8 @@ else:
                 st.caption(f)
     as_of = prices_as_of(committed["tickers"], committed["period"])
     c1, c2 = st.columns([3, 1], vertical_alignment="center")
-    c1.caption((f"시세 {as_of:%m/%d %H:%M} 기준" if as_of is not None else "시세")
-               + " · 장중에는 10분, 장 밖에서는 1시간마다 새로 받습니다 (Yahoo 국내 시세는 15~20분 지연)"
+    c1.caption((f"일봉 {as_of:%m/%d %H:%M} 기준" if as_of is not None else "일봉")
+               + " (저점·단계 신호 계산용) · 장중에는 10분, 장 밖에서는 1시간마다 새로 받습니다"
                + (" · ✅ 방금 새로 받았습니다" if ss.pop("prices_refreshed", False) else ""))
     c2.button("🔄 시세 새로고침", key="refresh_prices", width="stretch", on_click=_refresh_prices,
               args=(committed["tickers"], committed["period"]),

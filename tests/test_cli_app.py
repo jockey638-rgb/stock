@@ -42,6 +42,13 @@ def fake_yahoo(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def no_live(monkeypatch):
+    """현재가(네이버·Yahoo)는 기본적으로 받지 않음 (장중에 테스트해도 결과가 같게)."""
+    from stockscan import live
+    monkeypatch.setattr(live, "live_quotes", lambda tickers, now=None, session=None: {})
+
+
+@pytest.fixture(autouse=True)
 def no_gist(monkeypatch):
     """보유 정보 Gist 는 기본적으로 빈 저장소로 (실제 GitHub 호출 안 함)."""
     from stockscan import holdings_store as hs
@@ -531,7 +538,7 @@ def test_refresh_button_fetches_prices_again(fake_yahoo, monkeypatch):
     at = _app()
     first = [s for s in fetched if not s.startswith("^")]
     assert sorted(first) == ["005930.KS", "069500.KS", "SPY"]
-    assert any(c.value.startswith("시세 ") and " 기준" in c.value for c in at.caption)
+    assert any(c.value.startswith("일봉 ") and " 기준" in c.value for c in at.caption)
     at.selectbox(key="detail_sel").set_value("SPY").run()
     assert len([s for s in fetched if not s.startswith("^")]) == 3  # 다시 그려도 캐시 사용
     at = click(at, key="refresh_prices")
@@ -539,6 +546,34 @@ def test_refresh_button_fetches_prices_again(fake_yahoo, monkeypatch):
     assert len([s for s in fetched if not s.startswith("^")]) == 6  # 새로고침하면 다시 받음
     assert fetched.count("^VIX") == 2  # VIX 도 다시
     assert any("방금 새로 받았습니다" in c.value for c in at.caption)
+
+
+def test_live_prices_update_summary_account_and_detail(fake_yahoo, fake_repo, fake_holdings, monkeypatch):
+    from stockscan import live
+    quotes = {"005930.KS": live.Quote(250.0, 200.0, "2026-12-02T10:15:00+09:00", "네이버")}
+    asked = []
+
+    def fake(tickers, now=None, session=None):
+        asked.append(list(tickers))
+        return dict(quotes)
+    monkeypatch.setattr(live, "live_quotes", fake)
+    at = _app({"GITHUB_TOKEN": "tok"})
+    assert not at.exception, at.exception
+    assert asked and asked[0] == ["005930.KS", "069500.KS", "SPY"]
+    row = summary_of(at).value.iloc[0]
+    assert row["현재가"] == 250.0 and row["등락률"] == 25.0  # 전일 200 → 250
+    assert row["평가금액"] == "2,500" and row["수익"].startswith("+150.00%")  # 10주 × 250, 매입가 100
+    assert any("현재가 " in c.value and "1/3종목 실시간 (네이버)" in c.value for c in at.caption)
+    cards = next(m.value for m in at.markdown if "위험자산 추가 한도" in m.value)
+    assert "2,500원" in cards and "비중 25.0%" in cards  # 총자산 10,000 대비
+    assert any(c.value.startswith("현재가 250.00") and "10:15 네이버" in c.value for c in at.caption)
+    other = summary_of(at).value.iloc[1]
+    assert other["현재가"] != 250.0  # 현재가가 없는 종목은 일봉 종가
+
+
+def test_no_live_prices_outside_market_hours(fake_yahoo):
+    at = _app()
+    assert any("장이 열린 종목이 없어" in c.value for c in at.caption)
 
 
 def test_verdict_styles_cover_all_codes():
